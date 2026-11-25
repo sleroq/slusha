@@ -38,7 +38,6 @@ in
         pkgs.bash
         pkgs.coreutils
         pkgs.postgresql
-        pkgs.util-linux
       ];
       environment = {
         DATA_DIR = "/var/lib/slusha";

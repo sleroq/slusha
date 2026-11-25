@@ -88,6 +88,7 @@ type Options = {
     adminIds: readonly number[];
     webAppUrl?: string;
     groupReplyAgeMs?: number;
+    waitForRecovery?: (chatId: number) => Promise<void>;
 };
 
 function messageText(message: { text?: string; caption?: string }) {
@@ -198,18 +199,20 @@ export function createAgentActions(
                 reply_parameters: { message_id: messageId },
             };
             if (key.topicId) options.message_thread_id = key.topicId;
-            const sent = await delivery.send(key.chatId, input.text, options);
-            await db.insert(events).values({
-                chatId: key.chatId,
-                topicId: key.topicId,
-                messageId: sent.message_id,
-                userId: sent.from?.id,
-                kind: 'bot_message',
-                payload: sent,
-                occurredAt: new Date(sent.date * 1000),
-                optedOut: false,
-            });
-            return `Sent as ${ref(sent.message_id)}`;
+            const sent = await delivery.sendAll(key.chatId, input.text, options);
+            await db.insert(events).values(
+                sent.map((message) => ({
+                    chatId: key.chatId,
+                    topicId: key.topicId,
+                    messageId: message.message_id,
+                    userId: message.from?.id,
+                    kind: 'bot_message',
+                    payload: message,
+                    occurredAt: new Date(message.date * 1000),
+                    optedOut: false,
+                })),
+            );
+            return `Sent as ${sent.map((message) => ref(message.message_id)).join(', ')}`;
         },
         async react(key, input) {
             const messageId = await target(key, input.targetRef);
@@ -972,9 +975,10 @@ export function createConversationHandler(options: Options) {
             update.edited_message?.chat.id ??
             update.message_reaction?.chat.id;
         if (chatId === undefined) return process(update, context);
-        const result = (tails.get(chatId) ?? Promise.resolve()).then(() =>
-            process(update, context),
-        );
+        const result = (tails.get(chatId) ?? Promise.resolve()).then(async () => {
+            await options.waitForRecovery?.(chatId);
+            return process(update, context);
+        });
         const tail = result.catch(() => {});
         tails.set(chatId, tail);
         try {

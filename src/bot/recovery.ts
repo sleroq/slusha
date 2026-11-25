@@ -1,4 +1,4 @@
-import { eq, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import type { AgentSessions } from '../agent';
 import type { Db } from '../db/client';
 import { chats, conversations, events } from '../db/schema';
@@ -36,7 +36,8 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
         .leftJoin(chats, eq(conversations.chatId, chats.id))
         .where(isNotNull(conversations.pendingRunEventId));
 
-    return rows.map((row) => {
+    const runs: PendingRun[] = [];
+    for (const row of rows) {
         if (
             row.eventId === null ||
             row.updateId === null ||
@@ -44,10 +45,24 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
             row.occurredAt === null ||
             row.chatType === null
         ) {
-            throw new Error('Interrupted run is missing its Telegram event');
+            console.error('Abandoning orphaned pending run', {
+                chatId: row.chatId,
+                topicId: row.topicId,
+                eventId: row.eventId,
+            });
+            await db
+                .update(conversations)
+                .set({ pendingRunEventId: null })
+                .where(
+                    and(
+                        eq(conversations.chatId, row.chatId),
+                        eq(conversations.topicId, row.topicId),
+                    ),
+                );
+            continue;
         }
         const privateChat = row.chatType === 'private';
-        return {
+        runs.push({
             chatId: row.chatId,
             topicId: row.topicId,
             eventId: row.eventId,
@@ -58,17 +73,44 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
                 !row.pendingRotation &&
                 !row.hiddenHistory &&
                 (privateChat || Date.now() - row.occurredAt.getTime() <= groupReplyAgeMs),
-        };
-    });
+        });
+    }
+    return runs;
+}
+
+export function startRecovery(sessions: AgentSessions, budgets: Budgets, runs: PendingRun[]) {
+    const byChat = new Map<number, Promise<void>[]>();
+    const all: Promise<void>[] = [];
+    for (const run of runs) {
+        const key = { chatId: run.chatId, topicId: run.topicId };
+        const task = (async () => {
+            try {
+                const result = await sessions.recover(key, String(run.updateId));
+                if (result)
+                    await budgets.record(key, run.userId, run.eventId, result.cumulativeUsage);
+                else await budgets.abandon(key);
+            } catch (error) {
+                console.error('Run recovery failed', { ...key, updateId: run.updateId }, error);
+            }
+        })();
+        all.push(task);
+        const list = byChat.get(run.chatId) ?? [];
+        list.push(task);
+        byChat.set(run.chatId, list);
+    }
+    const done = Promise.all(all).then(() => {});
+    return {
+        done,
+        async waitForChat(chatId: number) {
+            const tasks = byChat.get(chatId);
+            if (!tasks) return;
+            await Promise.all(tasks);
+        },
+    };
 }
 
 export async function recoverRuns(sessions: AgentSessions, budgets: Budgets, runs: PendingRun[]) {
-    for (const run of runs) {
-        const key = { chatId: run.chatId, topicId: run.topicId };
-        const result = await sessions.recover(key, String(run.updateId));
-        if (result) await budgets.record(key, run.userId, run.eventId, result.cumulativeUsage);
-        else await budgets.abandon(key);
-    }
+    await startRecovery(sessions, budgets, runs).done;
 }
 
 export function resumeRequest(runs: PendingRun[], key: { chatId: number; topicId: number }) {

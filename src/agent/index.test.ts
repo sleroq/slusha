@@ -278,3 +278,83 @@ test('behavior prompts are durable, append only on change, and reset with the se
         await rm(dir, { recursive: true, force: true });
     }
 });
+
+test('bounds large tool outputs and evicts idle SQLite sessions cleanly', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'slusha-bounds-'));
+    const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const bigOutput = `START-${'a'.repeat(30_000)}-END\nExit code: 0`;
+    const actions: AgentActions = {
+        async reply() {},
+        async react() {},
+        async shell() {
+            return bigOutput;
+        },
+    };
+    const sessions = await createAgentSessions({
+        dataDir: dir,
+        actions,
+        models,
+        maxOpenSessions: 1,
+        idleTimeoutMs: 60_000,
+    });
+    const firstKey = { chatId: 1, topicId: 0 };
+    const secondKey = { chatId: 2, topicId: 0 };
+    let toolOutput = '';
+    try {
+        faux.setResponses([
+            fauxAssistantMessage([fauxToolCall('shell', { command: 'big' })], {
+                stopReason: 'toolUse',
+            }),
+            (context) => {
+                toolOutput = JSON.stringify(context.messages);
+                return fauxAssistantMessage('done');
+            },
+        ]);
+        await sessions.run(firstKey, {
+            eventId: 1,
+            generation: 0,
+            requestId: 'big-1',
+            model: 'first',
+            text: 'run big command',
+        });
+        expect(toolOutput).toContain('START-');
+        expect(toolOutput).toContain('-END');
+        expect(toolOutput).toContain('Exit code: 0');
+        expect(toolOutput).toContain('truncated');
+        expect(toolOutput.length).toBeLessThan(25_000);
+        expect(sessions.openCount).toBe(1);
+
+        faux.setResponses([fauxAssistantMessage('done')]);
+        await sessions.run(secondKey, {
+            eventId: 2,
+            generation: 0,
+            requestId: 'chat-2',
+            model: 'first',
+            text: 'hello second chat',
+        });
+        const deadline = Date.now() + 2000;
+        while (sessions.openCount > 1 && Date.now() < deadline) await Bun.sleep(10);
+        expect(sessions.openCount).toBe(1);
+
+        let reopenedContext = '';
+        faux.setResponses([
+            (context) => {
+                reopenedContext = JSON.stringify(context.messages);
+                return fauxAssistantMessage('done');
+            },
+        ]);
+        await sessions.run(firstKey, {
+            eventId: 3,
+            generation: 0,
+            requestId: 'reopen-1',
+            model: 'first',
+            text: 'still remember?',
+        });
+        expect(reopenedContext).toContain('run big command');
+    } finally {
+        await sessions.close();
+        await rm(dir, { recursive: true, force: true });
+    }
+});

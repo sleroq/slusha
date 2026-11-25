@@ -9,11 +9,36 @@ export class PermanentTelegramError extends Error {
     }
 }
 
+const maxMessageLength = 4096;
+
+function splitText(text: string): string[] {
+    if (text.length <= maxMessageLength) return [text];
+    const chunks: string[] = [];
+    let remaining = text;
+    while (remaining.length > maxMessageLength) {
+        const slice = remaining.slice(0, maxMessageLength);
+        const minSplit = Math.floor(maxMessageLength / 2);
+        let splitAt = slice.lastIndexOf('\n');
+        if (splitAt < minSplit) splitAt = slice.lastIndexOf(' ');
+        if (splitAt < minSplit || remaining.slice(0, splitAt).trim().length === 0) {
+            chunks.push(slice);
+            remaining = remaining.slice(maxMessageLength);
+        } else {
+            chunks.push(remaining.slice(0, splitAt));
+            remaining = remaining.slice(splitAt + 1);
+        }
+    }
+    if (remaining.length > 0) chunks.push(remaining);
+    return chunks;
+}
+
 function lostRights(error: GrammyError) {
+    const description = error.description.toLowerCase();
     return (
         error.error_code === 403 ||
         (error.error_code === 400 &&
-            error.description.toLowerCase().includes('not enough rights to send text messages'))
+            (description.includes('not enough rights to send text messages') ||
+                description.includes('have no rights to send a message')))
     );
 }
 
@@ -23,12 +48,22 @@ function permanent(error: GrammyError) {
         lostRights(error) ||
         (error.error_code === 400 &&
             (description.includes('message to be replied not found') ||
-                description.includes('chat not found')))
+                description.includes('chat not found') ||
+                description.includes('message is too long') ||
+                description.includes('message text is empty') ||
+                description.includes('message thread not found') ||
+                description.includes('topic_closed') ||
+                description.includes('topic closed') ||
+                description.includes('chat was upgraded')))
     );
 }
 
 export function createTelegramDelivery(db: Db, api: Api) {
-    async function send(chatId: number, text: string, options?: Parameters<Api['sendMessage']>[2]) {
+    async function sendOne(
+        chatId: number,
+        text: string,
+        options?: Parameters<Api['sendMessage']>[2],
+    ) {
         try {
             return await api.sendMessage(chatId, text, options);
         } catch (error) {
@@ -37,6 +72,30 @@ export function createTelegramDelivery(db: Db, api: Api) {
                 await db.update(chats).set({ sendBlocked: true }).where(eq(chats.id, chatId));
             throw new PermanentTelegramError(error);
         }
+    }
+
+    async function sendAll(
+        chatId: number,
+        text: string,
+        options?: Parameters<Api['sendMessage']>[2],
+    ) {
+        const chunks = splitText(text);
+        const sent: Awaited<ReturnType<Api['sendMessage']>>[] = [];
+        for (const [index, chunk] of chunks.entries()) {
+            let chunkOptions = options;
+            if (options && chunks.length > 1) {
+                chunkOptions = { ...options };
+                if (index > 0) delete chunkOptions.reply_parameters;
+                if (index < chunks.length - 1) delete chunkOptions.reply_markup;
+            }
+            sent.push(await sendOne(chatId, chunk, chunkOptions));
+        }
+        return sent;
+    }
+
+    async function send(chatId: number, text: string, options?: Parameters<Api['sendMessage']>[2]) {
+        const sent = await sendAll(chatId, text, options);
+        return sent.at(-1)!;
     }
 
     async function canSend(chatId: number, topicId: number) {
@@ -77,5 +136,5 @@ export function createTelegramDelivery(db: Db, api: Api) {
         }
     }
 
-    return { send, canSend, getChatMember };
+    return { send, sendAll, canSend, getChatMember };
 }

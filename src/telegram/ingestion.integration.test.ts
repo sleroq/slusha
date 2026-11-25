@@ -378,3 +378,71 @@ test.skipIf(!databaseUrl)('polls and processes inline queries', async () => {
         await sql.end();
     }
 });
+
+test.skipIf(!databaseUrl)(
+    'prunes old completed updates while retaining pending updates and the newest offset anchor',
+    async () => {
+        if (!databaseUrl) throw new Error('TELEGRAM_TEST_DATABASE_URL is required');
+        const sql = postgres(databaseUrl, { max: 1 });
+        const schema = `telegram_prune_${crypto.randomUUID().replaceAll('-', '')}`;
+        await sql.unsafe(`CREATE SCHEMA ${schema}`);
+        const url = new URL(databaseUrl);
+        url.searchParams.set('options', `-c search_path=${schema}`);
+        const { db, close } = createDb(url.toString());
+        let ingestion: ReturnType<typeof createIngestion> | undefined;
+
+        try {
+            await sql.unsafe(
+                `CREATE TABLE ${schema}.updates (id bigint PRIMARY KEY, payload jsonb NOT NULL, received_at timestamptz DEFAULT now(), status text DEFAULT 'pending')`,
+            );
+            await sql.unsafe(
+                `INSERT INTO ${schema}.updates (id, payload, received_at, status) VALUES
+                    (1, '{"update_id":1}', now() - interval '3 days', 'done'),
+                    (2, '{"update_id":2}', now() - interval '2 days', 'done'),
+                    (3, '{"update_id":3}', now() - interval '2 days', 'pending'),
+                    (4, '{"update_id":4}', now() - interval '2 days', 'done')`,
+            );
+
+            let offset: number | undefined;
+            ingestion = createIngestion({
+                db,
+                doneRetentionMs: 24 * 60 * 60 * 1000,
+                pruneIntervalMs: 60_000,
+                api: {
+                    async getUpdates(options, signal) {
+                        offset = options?.offset;
+                        await new Promise<void>((resolve) =>
+                            signal?.addEventListener('abort', () => resolve(), { once: true }),
+                        );
+                        return [];
+                    },
+                },
+                async processUpdate() {
+                    await Bun.sleep(50);
+                },
+            });
+
+            await ingestion.start();
+            await until(async () => {
+                const rows = await sql.unsafe(
+                    `SELECT id, status FROM ${schema}.updates ORDER BY id`,
+                );
+                return rows.length === 2 && rows.every((row) => row.status === 'done');
+            });
+
+            const remaining = await sql.unsafe(
+                `SELECT id, status FROM ${schema}.updates ORDER BY id`,
+            );
+            expect(remaining.map((row) => [Number(row.id), row.status])).toEqual([
+                [3, 'done'],
+                [4, 'done'],
+            ]);
+            expect(offset).toBe(5);
+        } finally {
+            await ingestion?.stop();
+            await close();
+            await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+            await sql.end();
+        }
+    },
+);

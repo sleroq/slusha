@@ -18,14 +18,14 @@ services:
 
     slusha:
         build: .
-        user: '0:0'
-        network_mode: host
         cap_drop:
             - ALL
         security_opt:
             - no-new-privileges:true
+        ports:
+            - '127.0.0.1:${WEB_PORT:-8080}:${WEB_PORT:-8080}'
         environment:
-            DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL for the compose database}
+            DATABASE_URL: ${DATABASE_URL:-postgres://slusha:${POSTGRES_PASSWORD}@db:5432/slusha}
             BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN}
             OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
             OPENCODE_TOKEN: ${OPENCODE_TOKEN:-}
@@ -40,12 +40,15 @@ services:
             LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-}
             WEB_APP_URL: ${WEB_APP_URL:-}
             WEB_PORT: ${WEB_PORT:-8080}
-            DATA_DIR: ${SLUSHA_DATA_DIR:?Set SLUSHA_DATA_DIR to an absolute host path}
+            DATA_DIR: /app/data
             SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
             BACKUP_DIR: /app/backups
+            BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-60}
             BACKUP_KEEP: ${BACKUP_KEEP:-10}
+            BACKUP_KEEP_HOURLY: ${BACKUP_KEEP_HOURLY:-24}
+            BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
         volumes:
-            - ${SLUSHA_DATA_DIR}:${SLUSHA_DATA_DIR}
+            - slusha-data:/app/data
             - backup-data:/app/backups
         depends_on:
             db:
@@ -66,4 +69,5 @@ services:
 
 volumes:
     postgres-data:
+    slusha-data:
     backup-data:

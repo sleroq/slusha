@@ -57,7 +57,21 @@ export type AgentSessionsOptions = {
     models?: Models;
     telemetry?: TelemetryContext;
     recoverOnStartup?: (key: AgentKey) => string | undefined | Promise<string | undefined>;
+    maxOpenSessions?: number;
+    idleTimeoutMs?: number;
 };
+
+const maxToolOutputChars = 20_000;
+const defaultMaxOpenSessions = 64;
+const defaultIdleTimeoutMs = 5 * 60 * 1000;
+
+function truncateToolOutput(text: string): string {
+    if (text.length <= maxToolOutputChars) return text;
+    const head = Math.floor(maxToolOutputChars / 2);
+    const tail = maxToolOutputChars - head;
+    const omitted = text.length - maxToolOutputChars;
+    return `${text.slice(0, head)}\n\n[... truncated ${omitted} characters ...]\n\n${text.slice(-tail)}`;
+}
 
 function content(text: string, images: AgentImage[] = []): UserMessage['content'] {
     return [
@@ -68,7 +82,7 @@ function content(text: string, images: AgentImage[] = []): UserMessage['content'
 
 function extension(key: AgentKey, actions: AgentActions) {
     function output(text: string | void) {
-        return { output: [{ type: 'text' as const, text: text ?? 'Done' }] };
+        return { output: [{ type: 'text' as const, text: truncateToolOutput(text ?? 'Done') }] };
     }
 
     const tools: import('@earendil-works/pi-durable').ToolRegistration[] = [
@@ -162,24 +176,78 @@ export async function createAgentSessions({
     models: providedModels,
     recoverOnStartup,
     telemetry,
+    maxOpenSessions = defaultMaxOpenSessions,
+    idleTimeoutMs = defaultIdleTimeoutMs,
 }: AgentSessionsOptions) {
     await mkdir(dataDir, { recursive: true });
     const defaults = createModels();
     if (!providedModels) defaults.setProvider(opencodeGoProvider());
     const models = providedModels ?? defaults;
     const sessions = new Map<string, Promise<Session>>();
+    const active = new Map<string, number>();
+    const lastUsed = new Map<string, number>();
+    const closing = new Map<string, Promise<void>>();
+    const resuming = new Set<string>();
     const deniedRecovery = new Set<string>();
     let closed = false;
 
     function name(key: AgentKey) {
         return `${key.chatId}_${key.topicId}`;
     }
+
+    async function evict(id: string) {
+        if (closed || (active.get(id) ?? 0) > 0 || resuming.has(id)) return;
+        const pending = sessions.get(id);
+        if (!pending) return;
+        sessions.delete(id);
+        lastUsed.delete(id);
+        const done = pending
+            .then((session) => session.harness.close(BACKGROUND_CONTEXT))
+            .catch(() => {});
+        closing.set(id, done);
+        try {
+            await done;
+        } finally {
+            if (closing.get(id) === done) closing.delete(id);
+        }
+    }
+
+    async function evictIdle() {
+        if (closed) return;
+        const now = Date.now();
+        const idle: string[] = [];
+        for (const id of sessions.keys()) {
+            if ((active.get(id) ?? 0) > 0 || resuming.has(id)) continue;
+            if (now - (lastUsed.get(id) ?? 0) >= idleTimeoutMs) {
+                await evict(id);
+            } else {
+                idle.push(id);
+            }
+        }
+        if (sessions.size <= maxOpenSessions) return;
+        idle.sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0));
+        for (const id of idle) {
+            if (sessions.size <= maxOpenSessions) break;
+            await evict(id);
+        }
+    }
+
+    const sweepTimer = setInterval(
+        () => {
+            void evictIdle();
+        },
+        Math.min(idleTimeoutMs, 60_000),
+    );
+    sweepTimer.unref();
+
     function open(key: AgentKey, approvedRequest?: string): Promise<Session> {
         if (closed) throw new Error('Agent sessions are closed');
         const id = name(key);
         let session = sessions.get(id);
         if (!session) {
+            const priorClose = closing.get(id);
             session = (async () => {
+                if (priorClose) await priorClose;
                 const registry = createRegistry();
                 const slusha = extension(key, actions);
                 registry.install(slusha);
@@ -204,6 +272,7 @@ export async function createAgentSessions({
                     );
                     const record = await latestAttempt(root, approvedRequest);
                     if (inputs.length && record && inputs.every((item) => item.id === record.id)) {
+                        resuming.add(id);
                         harness.resume();
                     } else {
                         await root.abort(BACKGROUND_CONTEXT, { background: true });
@@ -213,7 +282,13 @@ export async function createAgentSessions({
                 }
                 return { harness, root, shell, tail: Promise.resolve() };
             })();
+            session.catch(() => {
+                if (sessions.get(id) === session) sessions.delete(id);
+                lastUsed.delete(id);
+                resuming.delete(id);
+            });
             sessions.set(id, session);
+            lastUsed.set(id, Date.now());
         }
         return session;
     }
@@ -221,10 +296,21 @@ export async function createAgentSessions({
         key: AgentKey,
         operation: (session: Session) => Promise<T>,
     ): Promise<T> {
-        const session = await open(key);
-        const result = session.tail.then(() => operation(session));
-        session.tail = result.catch(() => {});
-        return result;
+        const id = name(key);
+        active.set(id, (active.get(id) ?? 0) + 1);
+        lastUsed.set(id, Date.now());
+        try {
+            const session = await open(key);
+            const result = session.tail.then(() => operation(session));
+            session.tail = result.catch(() => {});
+            return await result;
+        } finally {
+            const remaining = (active.get(id) ?? 1) - 1;
+            if (remaining <= 0) active.delete(id);
+            else active.set(id, remaining);
+            lastUsed.set(id, Date.now());
+            void evictIdle();
+        }
     }
 
     const discovered: AgentKey[] = [];
@@ -243,6 +329,9 @@ export async function createAgentSessions({
 
     return {
         discovered,
+        get openCount() {
+            return sessions.size;
+        },
         append(key: AgentKey, event: AgentEvent) {
             return inSession(key, async ({ root }) => {
                 let message: UserMessage | import('@earendil-works/pi-ai').SystemMessage = {
@@ -365,113 +454,135 @@ export async function createAgentSessions({
         },
         recover(key: AgentKey, requestId: string) {
             return inSession(key, async ({ root, harness }) => {
-                const record = await latestAttempt(root, requestId);
-                if (!record) return undefined;
-                const submission = await harness.submission(record.id, BACKGROUND_CONTEXT);
-                if (!submission) throw new Error('Persisted submission is missing');
-                const settlement = await submission.wait(BACKGROUND_CONTEXT);
-                return { settlement, cumulativeUsage: await harness.usage(BACKGROUND_CONTEXT) };
+                try {
+                    const record = await latestAttempt(root, requestId);
+                    if (!record) return undefined;
+                    const submission = await harness.submission(record.id, BACKGROUND_CONTEXT);
+                    if (!submission) throw new Error('Persisted submission is missing');
+                    const settlement = await submission.wait(BACKGROUND_CONTEXT);
+                    return { settlement, cumulativeUsage: await harness.usage(BACKGROUND_CONTEXT) };
+                } finally {
+                    resuming.delete(name(key));
+                }
             });
         },
         run(key: AgentKey, input: AgentInput) {
             return inSession(key, async ({ root, harness, shell }) => {
-                await root.waitForIdle(BACKGROUND_CONTEXT);
-                const existing = await latestAttempt(root, input.requestId);
-                if (
-                    existing &&
-                    !(existing.status === 'unanswered' && existing.reason === 'aborted')
-                ) {
-                    const submission = await harness.submission(existing.id, BACKGROUND_CONTEXT);
-                    if (!submission) throw new Error('Persisted submission is missing');
-                    return {
-                        settlement: await submission.wait(BACKGROUND_CONTEXT),
-                        cumulativeUsage: await harness.usage(BACKGROUND_CONTEXT),
-                    };
-                }
+                try {
+                    await root.waitForIdle(BACKGROUND_CONTEXT);
+                    const existing = await latestAttempt(root, input.requestId);
+                    if (
+                        existing &&
+                        !(existing.status === 'unanswered' && existing.reason === 'aborted')
+                    ) {
+                        const submission = await harness.submission(
+                            existing.id,
+                            BACKGROUND_CONTEXT,
+                        );
+                        if (!submission) throw new Error('Persisted submission is missing');
+                        return {
+                            settlement: await submission.wait(BACKGROUND_CONTEXT),
+                            cumulativeUsage: await harness.usage(BACKGROUND_CONTEXT),
+                        };
+                    }
 
-                const model = models.getModel('opencode-go', input.model);
-                const view = await root.context(BACKGROUND_CONTEXT);
-                const messages = view.messages;
-                const hasImages =
-                    (input.images?.length ?? 0) > 0 ||
-                    messages.some(
-                        (message) =>
-                            Array.isArray(message.content) &&
-                            message.content.some((block) => block.type === 'image'),
-                    );
-                if (model && hasImages && !model.input.includes('image')) {
-                    throw new UnsupportedImageModelError(input.model);
-                }
+                    const model = models.getModel('opencode-go', input.model);
+                    const view = await root.context(BACKGROUND_CONTEXT);
+                    const messages = view.messages;
+                    const hasImages =
+                        (input.images?.length ?? 0) > 0 ||
+                        messages.some(
+                            (message) =>
+                                Array.isArray(message.content) &&
+                                message.content.some((block) => block.type === 'image'),
+                        );
+                    if (model && hasImages && !model.input.includes('image')) {
+                        throw new UnsupportedImageModelError(input.model);
+                    }
 
-                let tools: import('@earendil-works/pi-durable').AgentChange['tools'] = null;
-                if (input.shellEnabled === false) tools = { remove: [shell] };
-                await root.configure(
-                    {
-                        model: { provider: 'opencode-go', modelId: input.model },
-                        instructions: '',
-                        tools,
-                    },
-                    BACKGROUND_CONTEXT,
-                );
-
-                const instructions = input.instructions ?? defaultPersonality;
-                const previous = view.entries.findLast(
-                    (entry, index) =>
-                        entry.kind === 'slusha.prompt' && view.contributions[index]?.length !== 0,
-                );
-                if (previous?.data !== instructions) {
-                    const prompt = await root.submit(
+                    let tools: import('@earendil-works/pi-durable').AgentChange['tools'] = null;
+                    if (input.shellEnabled === false) tools = { remove: [shell] };
+                    await root.configure(
                         {
-                            type: 'write',
-                            requestId: `prompt:${crypto.randomUUID()}`,
+                            model: { provider: 'opencode-go', modelId: input.model },
+                            instructions: '',
+                            tools,
+                        },
+                        BACKGROUND_CONTEXT,
+                    );
+
+                    const instructions = input.instructions ?? defaultPersonality;
+                    const previous = view.entries.findLast(
+                        (entry, index) =>
+                            entry.kind === 'slusha.prompt' &&
+                            view.contributions[index]?.length !== 0,
+                    );
+                    if (previous?.data !== instructions) {
+                        const prompt = await root.submit(
+                            {
+                                type: 'write',
+                                requestId: `prompt:${crypto.randomUUID()}`,
+                                entry: {
+                                    kind: 'slusha.prompt',
+                                    data: instructions,
+                                    model: [
+                                        {
+                                            role: 'system',
+                                            content: '',
+                                            sections: { 'Behavioral instructions': instructions },
+                                            timestamp: Date.now(),
+                                        },
+                                    ],
+                                },
+                            },
+                            BACKGROUND_CONTEXT,
+                        );
+                        await prompt.wait(BACKGROUND_CONTEXT);
+                    }
+
+                    const submission = await root.submit(
+                        {
+                            type: 'input',
+                            requestId: existing
+                                ? `run:${input.requestId}:retry:${existing.id}`
+                                : `run:${input.requestId}`,
+                            content: content(input.text, input.images),
                             entry: {
-                                kind: 'slusha.prompt',
-                                data: instructions,
-                                model: [
-                                    {
-                                        role: 'system',
-                                        content: '',
-                                        sections: { 'Behavioral instructions': instructions },
-                                        timestamp: Date.now(),
-                                    },
-                                ],
+                                kind: 'slusha.input',
+                                data: { generation: input.generation, eventId: input.eventId },
                             },
                         },
                         BACKGROUND_CONTEXT,
                     );
-                    await prompt.wait(BACKGROUND_CONTEXT);
+                    const settlement = await submission.wait(BACKGROUND_CONTEXT);
+                    return { settlement, cumulativeUsage: await harness.usage(BACKGROUND_CONTEXT) };
+                } finally {
+                    resuming.delete(name(key));
                 }
-
-                const submission = await root.submit(
-                    {
-                        type: 'input',
-                        requestId: existing
-                            ? `run:${input.requestId}:retry:${existing.id}`
-                            : `run:${input.requestId}`,
-                        content: content(input.text, input.images),
-                        entry: {
-                            kind: 'slusha.input',
-                            data: { generation: input.generation, eventId: input.eventId },
-                        },
-                    },
-                    BACKGROUND_CONTEXT,
-                );
-                const settlement = await submission.wait(BACKGROUND_CONTEXT);
-                return { settlement, cumulativeUsage: await harness.usage(BACKGROUND_CONTEXT) };
             });
         },
         reset(key: AgentKey) {
             return inSession(key, async ({ root }) => {
-                await root.reset(undefined, BACKGROUND_CONTEXT);
+                try {
+                    await root.reset(undefined, BACKGROUND_CONTEXT);
+                } finally {
+                    resuming.delete(name(key));
+                }
             });
         },
         async close() {
             closed = true;
-            await Promise.all(
-                [...sessions.values()].map(async (session) =>
+            clearInterval(sweepTimer);
+            const openSessions = [...sessions.values()];
+            sessions.clear();
+            lastUsed.clear();
+            resuming.clear();
+            await Promise.all([
+                ...closing.values(),
+                ...openSessions.map(async (session) =>
                     (await session).harness.close(BACKGROUND_CONTEXT),
                 ),
-            );
+            ]);
         },
     };
 }

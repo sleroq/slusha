@@ -15,7 +15,7 @@ import { createAgentSessions } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events, optOuts, usage } from '../db/schema';
 import { createBudgets } from './budget';
-import { pendingRuns, recoverRuns, resumeRequest } from './recovery';
+import { pendingRuns, recoverRuns, resumeRequest, startRecovery } from './recovery';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const cases = [
@@ -222,3 +222,99 @@ for (const scenario of cases) {
         30_000,
     );
 }
+
+test.skipIf(!databaseUrl)(
+    'abandons orphaned pending runs without crashing and gates only recovering chats',
+    async () => {
+        if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
+        const schema = `recovery_orphan_${crypto.randomUUID().replaceAll('-', '')}`;
+        const admin = postgres(databaseUrl, { max: 1, onnotice: () => {} });
+        await admin.unsafe(`CREATE SCHEMA ${schema}`);
+        const url = new URL(databaseUrl);
+        url.searchParams.set('options', `-c search_path=${schema}`);
+        const { db, close } = createDb(url.toString());
+        const dir = await mkdtemp(join(tmpdir(), 'slusha-orphan-'));
+        let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
+        try {
+            await migrate(db, {
+                migrationsFolder: join(import.meta.dir, '../db/migrations'),
+                migrationsSchema: schema,
+            });
+            await db.insert(conversations).values({
+                chatId: -200,
+                topicId: 0,
+                sessionId: '-200_0',
+                pendingRunEventId: 999999,
+            });
+            const runs = await pendingRuns(db, 15 * 60_000);
+            expect(runs).toEqual([]);
+            const [cleared] = await db.select().from(conversations);
+            expect(cleared?.pendingRunEventId).toBeNull();
+
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => {
+                release = resolve;
+            });
+            await db.insert(chats).values({ id: 55, type: 'private', info: {} });
+            const [event] = await db
+                .insert(events)
+                .values({
+                    updateId: 700,
+                    chatId: 55,
+                    topicId: 0,
+                    messageId: 700,
+                    userId: 55,
+                    kind: 'message',
+                    payload: {},
+                    occurredAt: new Date(),
+                })
+                .returning();
+            await db.insert(conversations).values({
+                chatId: 55,
+                topicId: 0,
+                sessionId: '55_0',
+                pendingRunEventId: event.id,
+            });
+            const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'test' }] });
+            const models = createModels();
+            models.setProvider(faux.provider);
+            sessions = await createAgentSessions({
+                dataDir: dir,
+                models,
+                actions: {
+                    async reply() {},
+                    async react() {},
+                    async shell() {
+                        return '';
+                    },
+                },
+            });
+            const activePending = await pendingRuns(db, 15 * 60_000);
+            const slowSessions = {
+                ...sessions,
+                async recover() {
+                    await gate;
+                    return undefined;
+                },
+            };
+            const recovery = startRecovery(slowSessions, createBudgets(db, {}), activePending);
+            await recovery.waitForChat(999);
+            let unblocked = false;
+            const waiting = recovery.waitForChat(55).then(() => {
+                unblocked = true;
+            });
+            await Bun.sleep(20);
+            expect(unblocked).toBe(false);
+            release();
+            await waiting;
+            await recovery.done;
+            expect(unblocked).toBe(true);
+        } finally {
+            await sessions?.close();
+            await close();
+            await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+            await admin.end();
+            await rm(dir, { recursive: true, force: true });
+        }
+    },
+);

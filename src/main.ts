@@ -7,7 +7,7 @@ import { createAgentSessions } from './agent';
 import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
 import { createAgentActions, createConversationHandler } from './bot/conversation';
-import { pendingRuns, recoverRuns, resumeRequest } from './bot/recovery';
+import { pendingRuns, resumeRequest, startRecovery } from './bot/recovery';
 import { createCharacters } from './characters';
 import { createNameGenerator } from './characters/generation';
 import { createDb } from './db/client';
@@ -25,12 +25,12 @@ function required(name: string) {
     return value;
 }
 
-function limit(name: string) {
+function limit(name: string, min = 1) {
     const value = process.env[name];
     if (!value) return undefined;
     const parsed = Number(value);
-    if (!Number.isSafeInteger(parsed) || parsed < 1)
-        throw new Error(`${name} must be a positive integer`);
+    if (!Number.isSafeInteger(parsed) || parsed < min)
+        throw new Error(`${name} must be an integer >= ${min}`);
     return parsed;
 }
 
@@ -107,7 +107,7 @@ const sessions = await createAgentSessions({
     telemetry: tracing.telemetry,
     recoverOnStartup: (key) => resumeRequest(pending, key),
 });
-await recoverRuns(sessions, budgets, pending);
+const recovery = startRecovery(sessions, budgets, pending);
 const processUpdate = createConversationHandler({
     db,
     api,
@@ -124,6 +124,7 @@ const processUpdate = createConversationHandler({
     groupReplyAgeMs,
     webAppUrl: process.env.WEB_APP_URL,
     resetFiles: (chatId) => sandbox.resetFiles({ chatId }),
+    waitForRecovery: (chatId) => recovery.waitForChat(chatId),
 });
 const ingestion = createIngestion({
     db,
@@ -163,8 +164,12 @@ const server = Bun.serve({
 await ingestion.start();
 const stopBackups = scheduleBackups(
     { databaseUrl, dataDir, backupDir: resolve(process.env.BACKUP_DIR ?? `${dataDir}/backups`) },
-    60_000,
-    limit('BACKUP_KEEP') ?? 10,
+    (limit('BACKUP_INTERVAL_SECONDS') ?? 60) * 1000,
+    {
+        recent: limit('BACKUP_KEEP') ?? 10,
+        hourly: limit('BACKUP_KEEP_HOURLY', 0) ?? 24,
+        daily: limit('BACKUP_KEEP_DAILY', 0) ?? 7,
+    },
 );
 console.log(`Slusha started; web listening on ${server.hostname}:${server.port}`);
 let stopping = false;
@@ -176,6 +181,7 @@ async function stop() {
     const stopped = ingestion.stop();
     await sandbox.close();
     await sessions.close();
+    await recovery.done;
     await stopped;
     await closeDb();
     await tracing.shutdown();

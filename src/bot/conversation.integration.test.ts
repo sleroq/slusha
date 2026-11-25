@@ -1369,3 +1369,45 @@ test.skipIf(!databaseUrl)(
         });
     },
 );
+
+test.skipIf(!databaseUrl)(
+    'splits replies longer than 4096 chars and treats permanent 400 send errors as non-retryable',
+    async () => {
+        await withApp(async ({ db, faux, sent, telegram, processUpdate }) => {
+            const longReply = `${'a'.repeat(3000)}\n${'b'.repeat(3000)}`;
+            faux.setResponses([
+                fauxAssistantMessage(
+                    [fauxToolCall('send_reply', { targetRef: 'm1', text: longReply })],
+                    { stopReason: 'toolUse' },
+                ),
+                fauxAssistantMessage('done'),
+            ]);
+            await processUpdate({
+                update_id: 1,
+                message: { ...message(1, 'slusha long', group), message_thread_id: 7 },
+            });
+            expect(sent).toHaveLength(2);
+            expect(sent[0]).toEqual({
+                chatId: group.id,
+                text: 'a'.repeat(3000),
+                options: { reply_parameters: { message_id: 1 }, message_thread_id: 7 },
+            });
+            expect(sent[1]).toEqual({
+                chatId: group.id,
+                text: 'b'.repeat(3000),
+                options: { message_thread_id: 7 },
+            });
+            const botEvents = (await db.select().from(events)).filter(
+                (row) => row.kind === 'bot_message',
+            );
+            expect(botEvents).toHaveLength(2);
+
+            telegram.sendError = {
+                code: 400,
+                description: 'Bad Request: message thread not found',
+            };
+            await processUpdate(update(2, '/budget', group));
+            expect((await db.select().from(chats))[0]?.sendBlocked).toBe(false);
+        });
+    },
+);

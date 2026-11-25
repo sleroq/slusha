@@ -175,6 +175,49 @@ test.skipIf(!available)(
             expect(
                 (await readdir(backupDir)).filter((name) => name.startsWith('backup-')).length,
             ).toBe(10);
+
+            for (const name of await readdir(backupDir))
+                await rm(join(backupDir, name), { recursive: true, force: true });
+            const seeded = [
+                'backup-2026-01-05T12-00-00.000Z-00000000-0000-4000-8000-000000000001',
+                'backup-2026-01-05T11-59-00.000Z-00000000-0000-4000-8000-000000000002',
+                'backup-2026-01-05T11-30-00.000Z-00000000-0000-4000-8000-000000000003',
+                'backup-2026-01-05T10-50-00.000Z-00000000-0000-4000-8000-000000000004',
+                'backup-2026-01-05T10-10-00.000Z-00000000-0000-4000-8000-000000000005',
+                'backup-2026-01-04T09-00-00.000Z-00000000-0000-4000-8000-000000000006',
+                'backup-2026-01-04T08-00-00.000Z-00000000-0000-4000-8000-000000000007',
+                'backup-2026-01-03T07-00-00.000Z-00000000-0000-4000-8000-000000000008',
+                'backup-2026-01-02T06-00-00.000Z-00000000-0000-4000-8000-000000000009',
+            ];
+            for (const name of seeded) await mkdir(join(backupDir, name));
+            const stopTiered = scheduleBackups(
+                { databaseUrl: sourceUrl.toString(), dataDir, backupDir },
+                50,
+                { recent: 2, hourly: 2, daily: 2 },
+            );
+            try {
+                const deadline = Date.now() + 10_000;
+                while (
+                    (await readdir(backupDir)).includes(
+                        'backup-2026-01-02T06-00-00.000Z-00000000-0000-4000-8000-000000000009',
+                    )
+                ) {
+                    if (Date.now() > deadline)
+                        throw new Error('Timed out waiting for tiered retention');
+                    await Bun.sleep(20);
+                }
+            } finally {
+                await stopTiered();
+            }
+            const remaining = (await readdir(backupDir)).sort();
+            // Keeps recent + distinct hourly + distinct daily snapshots, pruning intra-bucket duplicates and older days.
+            expect(remaining).toHaveLength(6);
+            expect(remaining).not.toContain(seeded[2]);
+            expect(remaining).not.toContain(seeded[4]);
+            expect(remaining).not.toContain(seeded[6]);
+            expect(remaining).not.toContain(seeded[8]);
+            const days = new Set(remaining.map((name) => name.slice(7, 17)));
+            expect(days.size).toBeGreaterThanOrEqual(3);
         } finally {
             sqlite?.close();
             await source?.end();

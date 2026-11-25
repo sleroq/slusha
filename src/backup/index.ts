@@ -1,4 +1,3 @@
-import { Database } from 'bun:sqlite';
 import { copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
@@ -7,6 +6,14 @@ interface BackupOptions {
     dataDir: string;
     backupDir: string;
 }
+
+export type BackupRetention =
+    | number
+    | {
+          recent: number;
+          hourly?: number;
+          daily?: number;
+      };
 
 interface RestoreOptions {
     databaseUrl: string;
@@ -86,15 +93,26 @@ async function entries(path: string) {
 
 async function snapshotSessions(source: string, target: string) {
     await mkdir(target);
+    let hasSessions = false;
     for (const entry of await entries(source)) {
         if (!entry.name.endsWith('.sqlite')) continue;
         if (!entry.isFile()) throw new Error(`Session is not a regular file: ${entry.name}`);
-        const db = new Database(join(source, entry.name), { readonly: true });
-        try {
-            db.query('VACUUM INTO ?').run(join(target, entry.name));
-        } finally {
-            db.close();
-        }
+        hasSessions = true;
+    }
+    if (!hasSessions) return;
+    const child = Bun.spawn(
+        [
+            process.execPath,
+            '--no-install',
+            join(import.meta.dir, 'snapshot-sqlite.ts'),
+            source,
+            target,
+        ],
+        { stdout: 'ignore', stderr: 'pipe' },
+    );
+    const stderr = await new Response(child.stderr).text();
+    if ((await child.exited) !== 0) {
+        throw new Error(stderr.trim() || 'SQLite session snapshot failed');
     }
 }
 
@@ -133,7 +151,46 @@ export async function createBackup({
     }
 }
 
-export function scheduleBackups(options: BackupOptions, intervalMs = 60_000, keep = 10) {
+function retainedBackups(backups: readonly string[], retention: BackupRetention): Set<string> {
+    if (typeof retention === 'number') return new Set(backups.slice(0, retention));
+    const kept = new Set<string>();
+    const coveredHours = new Set<string>();
+    const coveredDays = new Set<string>();
+    const hourlyLimit = retention.hourly ?? 0;
+    const dailyLimit = retention.daily ?? 0;
+    let hourlyKept = 0;
+    let dailyKept = 0;
+
+    for (const name of backups) {
+        const hour = name.slice(7, 20); // YYYY-MM-DDTHH
+        const day = name.slice(7, 17); // YYYY-MM-DD
+        if (kept.size < retention.recent) {
+            kept.add(name);
+            coveredHours.add(hour);
+            coveredDays.add(day);
+            continue;
+        }
+        if (hourlyKept < hourlyLimit && !coveredHours.has(hour)) {
+            kept.add(name);
+            coveredHours.add(hour);
+            coveredDays.add(day);
+            hourlyKept++;
+            continue;
+        }
+        if (dailyKept < dailyLimit && !coveredDays.has(day)) {
+            kept.add(name);
+            coveredDays.add(day);
+            dailyKept++;
+        }
+    }
+    return kept;
+}
+
+export function scheduleBackups(
+    options: BackupOptions,
+    intervalMs = 60_000,
+    retention: BackupRetention = 10,
+) {
     let running: Promise<void> | undefined;
     const timer = setInterval(() => {
         if (running) return;
@@ -150,8 +207,11 @@ export function scheduleBackups(options: BackupOptions, intervalMs = 60_000, kee
                     .map((entry) => entry.name)
                     .sort()
                     .reverse();
-                for (const name of backups.slice(keep))
-                    await rm(join(options.backupDir, name), { recursive: true, force: true });
+                const kept = retainedBackups(backups, retention);
+                for (const name of backups) {
+                    if (!kept.has(name))
+                        await rm(join(options.backupDir, name), { recursive: true, force: true });
+                }
             })
             .catch((error) => console.error('Backup failed:', error))
             .finally(() => {

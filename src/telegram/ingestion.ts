@@ -1,4 +1,4 @@
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
 import { GrammyError } from 'grammy';
 import type { Update } from 'grammy/types';
 import type { Db } from '../db/client';
@@ -8,6 +8,8 @@ import { imageFile } from './messages';
 
 // Telegram may randomize the next update ID after a week without updates.
 const offsetIdleMs = 6 * 24 * 60 * 60 * 1000;
+const defaultDoneRetentionMs = 24 * 60 * 60 * 1000;
+const defaultPruneIntervalMs = 60 * 60 * 1000;
 
 export interface IngestionApi {
     getUpdates(
@@ -31,6 +33,8 @@ interface IngestionOptions {
     api: IngestionApi;
     processUpdate(this: void, update: Update, context: { deferReply: boolean }): Promise<void>;
     onError?(this: void, error: Error): void;
+    doneRetentionMs?: number;
+    pruneIntervalMs?: number;
 }
 
 function lane(update: Update): string {
@@ -53,7 +57,7 @@ function privateMessage(update: Update | undefined) {
     return (text.length > 0 || imageFile(message) !== undefined) && !text.startsWith('/');
 }
 
-function retryDelay(error: unknown, delay: number) {
+function retryDelay(error: Error, delay: number) {
     if (
         error instanceof GrammyError &&
         error.error_code === 429 &&
@@ -77,12 +81,44 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
     });
 }
 
-export function createIngestion({ db, api, processUpdate, onError }: IngestionOptions) {
+export function createIngestion({
+    db,
+    api,
+    processUpdate,
+    onError,
+    doneRetentionMs = defaultDoneRetentionMs,
+    pruneIntervalMs = defaultPruneIntervalMs,
+}: IngestionOptions) {
     const queues = new Map<string, Update[]>();
     const workers = new Set<Promise<void>>();
     let controller: AbortController | undefined;
     let startup: Promise<void> | undefined;
     let polling: Promise<void> | undefined;
+    let pruneTimer: ReturnType<typeof setInterval> | undefined;
+    let pruning: Promise<void> | undefined;
+
+    function pruneDone() {
+        if (pruning) return pruning;
+        const cutoff = new Date(Date.now() - doneRetentionMs);
+        pruning = db
+            .delete(updates)
+            .where(
+                and(
+                    eq(updates.status, 'done'),
+                    lt(updates.receivedAt, cutoff),
+                    sql`${updates.id} NOT IN (SELECT id FROM updates ORDER BY received_at DESC, id DESC LIMIT 1)`,
+                ),
+            )
+            .then(() => {})
+            .catch((error) => {
+                if (error instanceof Error) onError?.(error);
+                else onError?.(new Error(String(error)));
+            })
+            .finally(() => {
+                pruning = undefined;
+            });
+        return pruning;
+    }
 
     function schedule(update: Update, signal: AbortSignal) {
         const key = lane(update);
@@ -109,9 +145,9 @@ export function createIngestion({ db, api, processUpdate, onError }: IngestionOp
                         queue.shift();
                         break;
                     } catch (error) {
-                        if (error instanceof Error) onError?.(error);
-                        else onError?.(new Error(String(error)));
-                        await wait(retryDelay(error, delay), signal);
+                        const cause = error instanceof Error ? error : new Error(String(error));
+                        onError?.(cause);
+                        await wait(retryDelay(cause, delay), signal);
                         delay = Math.min(delay * 2, 30_000);
                     }
                 }
@@ -174,9 +210,9 @@ export function createIngestion({ db, api, processUpdate, onError }: IngestionOp
                 delay = 250;
             } catch (error) {
                 if (signal.aborted) break;
-                if (error instanceof Error) onError?.(error);
-                else onError?.(new Error(String(error)));
-                await wait(retryDelay(error, delay), signal);
+                const cause = error instanceof Error ? error : new Error(String(error));
+                onError?.(cause);
+                await wait(retryDelay(cause, delay), signal);
                 delay = Math.min(delay * 2, 30_000);
             }
         }
@@ -202,6 +238,11 @@ export function createIngestion({ db, api, processUpdate, onError }: IngestionOp
                 // SAFETY: The updates table contains Telegram payloads written by ingestion.
                 schedule(row.payload as Update, signal);
             }
+            void pruneDone();
+            pruneTimer = setInterval(() => {
+                void pruneDone();
+            }, pruneIntervalMs);
+            pruneTimer.unref();
             polling = poll(latest && latest.id + 1, latest?.receivedAt?.getTime(), signal);
         })();
         return startup;
@@ -210,10 +251,15 @@ export function createIngestion({ db, api, processUpdate, onError }: IngestionOp
     async function stop(): Promise<void> {
         if (!controller) return;
         controller.abort();
+        if (pruneTimer) {
+            clearInterval(pruneTimer);
+            pruneTimer = undefined;
+        }
         try {
             await startup;
             await polling;
             await Promise.all(workers);
+            await pruning;
         } finally {
             controller = undefined;
             startup = undefined;
