@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends postgresql-clie
     && mkdir -p /app/data /app/backups && chown bun:bun /app/data /app/backups
 COPY --from=builder --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=builder --chown=bun:bun /app/src ./src
+COPY --from=builder --chown=bun:bun /app/locales ./locales
 COPY --from=builder --chown=bun:bun /app/shared ./shared
 COPY --from=builder --chown=bun:bun /app/packages ./packages
 COPY --from=builder --chown=bun:bun /app/web/build ./web/build

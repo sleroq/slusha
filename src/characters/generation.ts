@@ -14,6 +14,33 @@ const responseSchema = z.object({
     names: z.array(z.string().trim().min(1).max(256)).min(1).max(40),
 });
 
+function parseNames(text: string): string[] {
+    const trimmed = text.trim();
+    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+    const candidate = fenced ? fenced[1]!.trim() : trimmed;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(candidate);
+    } catch {
+        const start = candidate.indexOf('{');
+        const end = candidate.lastIndexOf('}');
+        if (start === -1 || end <= start) throw new Error('Invalid character names JSON');
+        parsed = JSON.parse(candidate.slice(start, end + 1));
+    }
+    const raw = z.object({ names: z.array(z.string()) }).parse(parsed).names;
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const item of raw) {
+        const value = item.trim().slice(0, 256);
+        const key = value.toLowerCase();
+        if (!value || seen.has(key)) continue;
+        seen.add(key);
+        normalized.push(value);
+        if (normalized.length === 40) break;
+    }
+    return responseSchema.parse({ names: normalized }).names;
+}
+
 export function createNameGenerator({
     models,
     settings,
@@ -65,6 +92,6 @@ export function createNameGenerator({
             .filter((block) => block.type === 'text')
             .map((block) => block.text)
             .join('');
-        return responseSchema.parse(JSON.parse(text)).names;
+        return parseNames(text);
     };
 }

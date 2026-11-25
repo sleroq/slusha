@@ -35,18 +35,20 @@ type ReplySettings = {
     tendToIgnoreProbability: number;
 };
 
-export function shouldReply(
+export type ReplyReason = 'private' | 'direct' | 'mention' | 'trigger' | 'random';
+
+export function replyReason(
     message: Message,
     bot: { id: number; username: string },
     settings: ReplySettings,
     random = Math.random,
-) {
-    if (message.chat.type === 'private') return true;
+): ReplyReason | undefined {
+    if (message.chat.type === 'private') return 'private';
     const text = message.text ?? message.caption ?? '';
     const ignored = text.length < 20 && ignore.some((pattern) => pattern.test(text));
     const direct = message.reply_to_message?.from?.id === bot.id;
-    if (direct && ignored && random() * 100 < settings.tendToIgnoreProbability) return false;
-    if (direct) return true;
+    if (direct && ignored && random() * 100 < settings.tendToIgnoreProbability) return undefined;
+    if (direct) return 'direct';
 
     const lower = text.toLowerCase();
     const mentioned =
@@ -59,12 +61,22 @@ export function shouldReply(
         });
     const forwardedBot =
         message.forward_origin?.type === 'user' && message.forward_origin.sender_user.id === bot.id;
-    if (mentioned && !forwardedBot) return true;
-    if (ignored && random() * 100 < settings.tendToIgnoreProbability) return false;
+    if (mentioned && !forwardedBot) return 'mention';
+    if (ignored && random() * 100 < settings.tendToIgnoreProbability) return undefined;
     if (
         settings.tendToReply.some((phrase) => lower.includes(phrase.toLowerCase())) &&
         random() * 100 < settings.tendToReplyProbability
     )
-        return true;
-    return random() * 100 < settings.randomReplyProbability;
+        return 'trigger';
+    if (random() * 100 < settings.randomReplyProbability) return 'random';
+    return undefined;
+}
+
+export function shouldReply(
+    message: Message,
+    bot: { id: number; username: string },
+    settings: ReplySettings,
+    random = Math.random,
+) {
+    return replyReason(message, bot, settings, random) !== undefined;
 }

@@ -50,6 +50,37 @@ await migrateDb(db);
 const telegramApiRoot = process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org';
 const api = new Api(botToken, { apiRoot: telegramApiRoot });
 const me = await api.getMe();
+void Promise.all([
+    api.setMyCommands([
+        { command: 'start', description: 'Приветствие и настройки' },
+        { command: 'help', description: 'Список команд' },
+        { command: 'character', description: 'Выбор персонажа' },
+        { command: 'budget', description: 'Остаток недельного лимита' },
+        { command: 'optout', description: 'Отключить обработку ваших сообщений' },
+        { command: 'optin', description: 'Включить обработку ваших сообщений' },
+        { command: 'language', description: 'Язык чата (админ)' },
+        { command: 'hatemode', description: 'Переключить хейтмод (админ)' },
+        { command: 'shell', description: 'Включить/выключить shell (админ)' },
+        { command: 'forget', description: 'Сбросить контекст (админ)' },
+        { command: 'lobotomy', description: 'Сбросить контекст и файлы (админ)' },
+    ]),
+    api.setMyCommands(
+        [
+            { command: 'start', description: 'Greet and open settings' },
+            { command: 'help', description: 'Show command list' },
+            { command: 'character', description: 'View or change character' },
+            { command: 'budget', description: 'Check weekly budget' },
+            { command: 'optout', description: 'Stop sending your messages to AI' },
+            { command: 'optin', description: 'Allow your messages again' },
+            { command: 'language', description: 'Set chat language (admin)' },
+            { command: 'hatemode', description: 'Toggle hatemode (admin)' },
+            { command: 'shell', description: 'Toggle shell tool (admin)' },
+            { command: 'forget', description: 'Reset conversation context (admin)' },
+            { command: 'lobotomy', description: 'Reset context and files (admin)' },
+        ],
+        { language_code: 'en' },
+    ),
+]).catch((error) => console.error('Could not register Telegram commands:', error));
 const adminIds = (process.env.BOT_ADMIN_IDS ?? '').split(',').filter(Boolean).map(Number);
 if (adminIds.some((id) => !Number.isSafeInteger(id) || id <= 0))
     throw new Error('BOT_ADMIN_IDS must be comma-separated Telegram user IDs');

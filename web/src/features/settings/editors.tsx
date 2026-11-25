@@ -26,12 +26,21 @@ export function PersonalView(props: {
     validation: Validation;
     resetKeys: ReadonlySet<string>;
     onChange: (field: ConfigField) => void;
+    onRaw: (field: ConfigField, value: string) => void;
+    inputValue: (field: ConfigField) => string;
     onReset: (field: ConfigField) => void;
     onCancelReset: (key: string) => void;
+    isDirty: (field: ConfigField) => boolean;
     onScope: (type: 'private' | 'group') => void;
     onGlobal: () => void;
     onPrompts: () => void;
 }) {
+    const inlinePersonalKeys = new Set([
+        'ai.characterNamesModel',
+        'locale',
+        'shellEnabled',
+        'hateMode',
+    ]);
     const about = () =>
         props.fields.find(
             (field): field is Extract<ConfigField, { kind: 'text' }> =>
@@ -91,7 +100,7 @@ export function PersonalView(props: {
                     </Row>
                 </Surface>
             </Show>
-            <For each={props.fields.filter((field) => field.key === 'ai.characterNamesModel')}>
+            <For each={props.fields.filter((field) => inlinePersonalKeys.has(field.key))}>
                 {(field) => (
                     <Surface>
                         <SettingField
@@ -100,11 +109,11 @@ export function PersonalView(props: {
                             error={props.validation[field.key]}
                             reset={props.resetKeys.has(field.key)}
                             onChange={props.onChange}
-                            onRaw={() => {}}
-                            inputValue={() => ''}
+                            onRaw={props.onRaw}
+                            inputValue={props.inputValue}
                             onReset={props.onReset}
                             onCancelReset={props.onCancelReset}
-                            isDirty={() => false}
+                            isDirty={props.isDirty}
                             onOpen={() => {}}
                         />
                     </Surface>

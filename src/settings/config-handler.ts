@@ -4,6 +4,7 @@ import { z } from 'zod/mini';
 import {
     updateConfigSchema,
     type ConfigChat,
+    type ConfigField,
     type ConfigScope,
     type ConfigResponse,
     type ApiErrorResponse,
@@ -11,7 +12,14 @@ import {
 import { CONFIG_CONTRACT_VERSION } from '../../shared/config-contract-version';
 import type { Db } from '../db/client';
 import { chatMembers, chats } from '../db/schema';
-import { promptKeys, type ModelOperation, type Settings, type SettingsScope } from './index';
+import { supportedLocales } from '../i18n';
+import {
+    optionalPromptKeys,
+    promptKeys,
+    type SettingOperation,
+    type Settings,
+    type SettingsScope,
+} from './index';
 
 export type TelegramApi = {
     getChatMember(chatId: number, userId: number): Promise<{ status: string; is_member?: boolean }>;
@@ -22,7 +30,13 @@ export type ConfigHandlerOptions = {
     adminIds: readonly number[];
     settings: Settings;
     api: TelegramApi;
+    memberCacheTtlMs?: number;
 };
+
+type ChatMember = Awaited<ReturnType<TelegramApi['getChatMember']>>;
+
+const defaultMemberCacheTtlMs = 30_000;
+const memberLookupBatchSize = 8;
 
 function json(body: ConfigResponse | ApiErrorResponse, status = 200) {
     return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
@@ -60,7 +74,35 @@ export function createConfigHandler({
     adminIds,
     settings,
     api,
+    memberCacheTtlMs = defaultMemberCacheTtlMs,
 }: ConfigHandlerOptions) {
+    const memberCache = new Map<string, { member: ChatMember | null; expiresAt: number }>();
+
+    async function fetchMember(chatId: number, userId: number, bypassCache: boolean) {
+        const key = `${chatId}:${userId}`;
+        const now = Date.now();
+        if (!bypassCache && memberCacheTtlMs > 0) {
+            const cached = memberCache.get(key);
+            if (cached && cached.expiresAt > now) return cached.member;
+        }
+        try {
+            const member = await api.getChatMember(chatId, userId);
+            if (memberCacheTtlMs > 0) {
+                if (memberCache.size > 2000) memberCache.clear();
+                memberCache.set(key, { member, expiresAt: now + memberCacheTtlMs });
+            }
+            return member;
+        } catch {
+            if (memberCacheTtlMs > 0) {
+                memberCache.set(key, {
+                    member: null,
+                    expiresAt: now + Math.min(memberCacheTtlMs, 5_000),
+                });
+            }
+            return null;
+        }
+    }
+
     async function handle(request: Request): Promise<Response> {
         const [scheme, initData] = request.headers.get('authorization')?.split(' ', 2) ?? [];
         if (scheme !== 'tma' || !initData) return error('Unauthorized', 401);
@@ -76,44 +118,6 @@ export function createConfigHandler({
         }
         if (request.method !== 'GET' && request.method !== 'PUT')
             return error('Method not allowed', 405);
-
-        const isAdmin = adminIds.includes(userId);
-        const scopes: ConfigScope[] = ['personal', 'private', 'group'];
-        if (isAdmin) scopes.push('global');
-        const rows = await db
-            .select({ id: chats.id, type: chats.type, info: chats.info })
-            .from(chatMembers)
-            .innerJoin(chats, eq(chatMembers.chatId, chats.id))
-            .where(eq(chatMembers.userId, userId));
-        const available: ConfigChat[] = [];
-        const members = new Map<number, Awaited<ReturnType<TelegramApi['getChatMember']>>>();
-        for (const row of rows) {
-            if (row.type === 'private') {
-                if (row.id === userId)
-                    available.push({
-                        id: row.id,
-                        title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
-                        type: 'private',
-                    });
-                continue;
-            }
-            if (row.type !== 'group' && row.type !== 'supergroup') continue;
-            try {
-                const member = await api.getChatMember(row.id, userId);
-                if (!isMember(member)) continue;
-                members.set(row.id, member);
-                available.push({
-                    id: row.id,
-                    title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
-                    type: 'group',
-                });
-            } catch {
-                // A chat whose current membership cannot be verified is not exposed.
-            }
-        }
-        if (!available.some((chat) => chat.type === 'private')) {
-            available.push({ id: userId, title: 'Private chat', type: 'private' });
-        }
 
         let scope: ConfigScope = 'personal';
         let chatId: number | undefined;
@@ -141,6 +145,51 @@ export function createConfigHandler({
                 if (!Number.isSafeInteger(chatId) || !/^-?\d+$/.test(rawId))
                     return error('Invalid chat', 400);
             }
+        }
+
+        const isAdmin = adminIds.includes(userId);
+        const scopes: ConfigScope[] = ['personal', 'private', 'group'];
+        if (isAdmin) scopes.push('global');
+        const rows = await db
+            .select({ id: chats.id, type: chats.type, info: chats.info })
+            .from(chatMembers)
+            .innerJoin(chats, eq(chatMembers.chatId, chats.id))
+            .where(eq(chatMembers.userId, userId));
+        const available: ConfigChat[] = [];
+        const members = new Map<number, ChatMember>();
+        const groupRows = rows.filter((row) => row.type === 'group' || row.type === 'supergroup');
+
+        for (const row of rows) {
+            if (row.type === 'private' && row.id === userId) {
+                available.push({
+                    id: row.id,
+                    title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
+                    type: 'private',
+                });
+            }
+        }
+        for (let i = 0; i < groupRows.length; i += memberLookupBatchSize) {
+            const batch = groupRows.slice(i, i + memberLookupBatchSize);
+            const results = await Promise.all(
+                batch.map(async (row) => {
+                    const bypass =
+                        request.method === 'PUT' && scope === 'group' && row.id === chatId;
+                    const member = await fetchMember(row.id, userId, bypass);
+                    return { row, member };
+                }),
+            );
+            for (const { row, member } of results) {
+                if (!member || !isMember(member)) continue;
+                members.set(row.id, member);
+                available.push({
+                    id: row.id,
+                    title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
+                    type: 'group',
+                });
+            }
+        }
+        if (!available.some((chat) => chat.type === 'private')) {
+            available.push({ id: userId, title: 'Private chat', type: 'private' });
         }
 
         let target: SettingsScope;
@@ -172,81 +221,127 @@ export function createConfigHandler({
             writable = member.status === 'creator' || member.status === 'administrator';
             target = { scope: 'chat', chatId };
         }
+
         if (operations) {
             if (!writable) return error('Forbidden', 403);
-            const validated: ModelOperation[] = [];
+            const validated: SettingOperation[] = [];
             for (const operation of operations) {
-                const parsed = z
-                    .enum([
-                        'ai.model',
-                        'ai.characterNamesModel',
-                        ...promptKeys,
-                        'javascriptEnabled',
-                    ])
-                    .safeParse(operation.key);
-                if (!parsed.success) return error('Unknown setting', 400);
-                const key = parsed.data;
-                if (key === 'javascriptEnabled' && scope === 'personal')
-                    return error('Forbidden', 403);
-                if ('reset' in operation) {
-                    validated.push({ key, reset: true });
-                } else if (key === 'javascriptEnabled') {
-                    const value = z.boolean().safeParse(operation.value);
-                    if (!value.success) return error('Invalid setting', 400);
-                    validated.push({ key, value: value.data });
-                } else {
-                    const value = z.string().safeParse(operation.value);
-                    if (!value.success || value.data.length > 32000)
-                        return error('Invalid setting', 400);
-                    if (
-                        (key === 'ai.model' || key === 'ai.characterNamesModel') &&
-                        !settings.models.includes(value.data)
-                    )
-                        return error('Invalid model', 400);
-                    validated.push({ key, value: value.data });
-                }
+                const parsed = settings.parseOperation(target, operation);
+                if (!parsed.ok) return error(parsed.error, parsed.status);
+                validated.push(parsed.operation);
             }
             await settings.apply(target, validated);
         }
-        const model = await settings.read(target);
-        const characterNamesModel = await settings.read(target, 'ai.characterNamesModel');
-        const prompts = await Promise.all(
-            promptKeys.map(async (key) => ({
+
+        const current = await settings.readAll(target);
+        const prompts: ConfigField[] = promptKeys.map((key) => {
+            const field: Extract<ConfigField, { kind: 'text' }> = {
                 key,
-                kind: 'text' as const,
+                kind: 'text',
                 multiline: true,
                 maxLength: 32000,
-                ...(await settings.read(target, key)),
+                ...current.get(key),
                 writable,
-            })),
-        );
+            };
+            if (optionalPromptKeys.has(key)) field.optional = true;
+            return field;
+        });
+        const fields: ConfigField[] = [
+            {
+                key: 'ai.model',
+                kind: 'select',
+                options: settings.models,
+                ...current.get('ai.model'),
+                writable,
+            },
+            {
+                key: 'ai.characterNamesModel',
+                kind: 'select',
+                options: settings.models,
+                ...current.get('ai.characterNamesModel'),
+                writable,
+            },
+            ...prompts,
+            {
+                key: 'locale',
+                kind: 'select',
+                options: [...supportedLocales],
+                ...current.get('locale'),
+                writable,
+            },
+            {
+                key: 'hateMode',
+                kind: 'boolean',
+                ...current.get('hateMode'),
+                writable,
+            },
+            {
+                key: 'shellEnabled',
+                kind: 'boolean',
+                ...current.get('shellEnabled'),
+                writable,
+            },
+            ...(scope === 'personal'
+                ? []
+                : ([
+                      {
+                          key: 'javascriptEnabled',
+                          kind: 'boolean',
+                          ...current.get('javascriptEnabled'),
+                          writable,
+                      },
+                      {
+                          key: 'names',
+                          kind: 'string-list',
+                          ...current.get('names'),
+                          writable,
+                      },
+                      {
+                          key: 'tendToReply',
+                          kind: 'string-list',
+                          ...current.get('tendToReply'),
+                          writable,
+                      },
+                      {
+                          key: 'randomReplyProbability',
+                          kind: 'range',
+                          min: 0,
+                          max: 100,
+                          step: 1,
+                          unit: '%',
+                          ...current.get('randomReplyProbability'),
+                          writable,
+                      },
+                      {
+                          key: 'tendToReplyProbability',
+                          kind: 'range',
+                          min: 0,
+                          max: 100,
+                          step: 1,
+                          unit: '%',
+                          ...current.get('tendToReplyProbability'),
+                          writable,
+                      },
+                      {
+                          key: 'tendToIgnoreProbability',
+                          kind: 'range',
+                          min: 0,
+                          max: 100,
+                          step: 1,
+                          unit: '%',
+                          ...current.get('tendToIgnoreProbability'),
+                          writable,
+                      },
+                  ] satisfies ConfigField[])),
+        ];
+
         const response: ConfigResponse = {
             contractVersion: CONFIG_CONTRACT_VERSION,
             scope,
             scopes,
             chats: available,
             isAdmin,
-            fields: [
-                { key: 'ai.model', kind: 'select', options: settings.models, ...model, writable },
-                {
-                    key: 'ai.characterNamesModel',
-                    kind: 'select',
-                    options: settings.models,
-                    ...characterNamesModel,
-                    writable,
-                },
-                ...prompts,
-                ...(scope === 'personal'
-                    ? []
-                    : [
-                          {
-                              key: 'javascriptEnabled',
-                              kind: 'boolean' as const,
-                              ...(await settings.read(target, 'javascriptEnabled')),
-                              writable,
-                          },
-                      ]),
-            ],
+            fields,
         };
         if (scope === 'private' || scope === 'group') response.chatId = chatId;
         return json(response);

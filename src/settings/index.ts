@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Db } from '../db/client';
 import * as schema from '../db/schema';
 import { defaultPersonality } from '../agent';
+import { supportedLocales } from '../i18n';
 
 export type SettingsScope =
     { scope: 'global' } | { scope: 'chat'; chatId: number } | { scope: 'user'; userId: number };
@@ -34,12 +35,60 @@ export const promptKeys = [
     'ai.chatActionsToolDescription',
     'startMessage',
 ] as const;
+export const optionalPromptKeys = new Set<PromptKey>([
+    'ai.prePrompt',
+    'ai.privateChatPromptAddition',
+    'ai.groupChatPromptAddition',
+    'ai.commentsPromptAddition',
+    'ai.finalPrompt',
+    'ai.chatActionsToolDescription',
+]);
 export type PromptKey = (typeof promptKeys)[number];
-export type ConfigKey = ModelKey | PromptKey | 'javascriptEnabled';
-export type ModelOperation =
-    | { key: ModelKey | PromptKey; value: string }
-    | { key: 'javascriptEnabled'; value: boolean }
+export const chatOnlyConfigKeys = [
+    'javascriptEnabled',
+    'randomReplyProbability',
+    'tendToReplyProbability',
+    'tendToIgnoreProbability',
+    'names',
+    'tendToReply',
+] as const;
+const chatOnlyConfigKeySet = new Set<string>(chatOnlyConfigKeys);
+export const configKeys = [
+    'ai.model',
+    'ai.characterNamesModel',
+    ...promptKeys,
+    'locale',
+    'hateMode',
+    'shellEnabled',
+    ...chatOnlyConfigKeys,
+] as const;
+export type ConfigKey = (typeof configKeys)[number];
+export type SettingValues = {
+    'ai.model': string;
+    'ai.characterNamesModel': string;
+    'ai.prompt': string;
+    'ai.prePrompt': string;
+    'ai.privateChatPromptAddition': string;
+    'ai.groupChatPromptAddition': string;
+    'ai.commentsPromptAddition': string;
+    'ai.hateModePrompt': string;
+    'ai.finalPrompt': string;
+    'ai.chatActionsToolDescription': string;
+    startMessage: string;
+    locale: (typeof supportedLocales)[number];
+    hateMode: boolean;
+    shellEnabled: boolean;
+    javascriptEnabled: boolean;
+    randomReplyProbability: number;
+    tendToReplyProbability: number;
+    tendToIgnoreProbability: number;
+    names: string[];
+    tendToReply: string[];
+};
+export type SettingOperation =
+    | { [K in ConfigKey]: { key: K; value: SettingValues[K] } }[ConfigKey]
     | { key: ConfigKey; reset: true };
+export type ModelOperation = SettingOperation;
 
 const names = [
     'слюша',
@@ -75,18 +124,17 @@ export function createSettings(db: Db, options: SettingsOptions) {
         'ai.finalPrompt': z.string().max(32000),
         'ai.chatActionsToolDescription': z.string().max(32000),
         startMessage: z.string().max(32000),
-        locale: z.string().min(2).max(32),
+        locale: z.enum(supportedLocales),
         hateMode: z.boolean(),
         shellEnabled: z.boolean(),
         javascriptEnabled: z.boolean(),
         randomReplyProbability: z.number().min(0).max(100),
         tendToReplyProbability: z.number().min(0).max(100),
         tendToIgnoreProbability: z.number().min(0).max(100),
-        names: z.array(z.string().min(1).max(256)).max(256),
-        tendToReply: z.array(z.string().min(1).max(256)).max(256),
+        names: z.array(z.string().trim().min(1).max(256)).max(256),
+        tendToReply: z.array(z.string().trim().min(1).max(256)).max(256),
     });
-    type Values = z.infer<typeof settingSchema>;
-    const defaults: Values = {
+    const defaults: SettingValues = {
         'ai.model': options.defaultModel,
         'ai.characterNamesModel': options.defaultModel,
         ...promptDefaults,
@@ -120,20 +168,39 @@ export function createSettings(db: Db, options: SettingsOptions) {
             .parse(Object.fromEntries(rows.map((row) => [row.key, row.value])));
     }
 
-    function read(
+    async function readAll(target: SettingsScope) {
+        const [global, own] = await Promise.all([
+            target.scope === 'global'
+                ? Promise.resolve<Partial<SettingValues>>({})
+                : overrides({ scope: 'global' }),
+            overrides(target),
+        ]);
+        const inherited: SettingValues =
+            target.scope === 'global' ? defaults : { ...defaults, ...global };
+        const effective: SettingValues = { ...inherited, ...own };
+        return {
+            get<K extends ConfigKey>(key: K) {
+                return {
+                    value: effective[key],
+                    inheritedValue: inherited[key],
+                    overridden: own[key] !== undefined,
+                };
+            },
+        };
+    }
+
+    function read(target: SettingsScope): Promise<{
+        value: SettingValues['ai.model'];
+        inheritedValue: SettingValues['ai.model'];
+        overridden: boolean;
+    }>;
+    function read<K extends ConfigKey>(
         target: SettingsScope,
-        key: 'javascriptEnabled',
-    ): Promise<{ value: boolean; inheritedValue: boolean; overridden: boolean }>;
-    function read(
-        target: SettingsScope,
-        key?: ModelKey | PromptKey,
-    ): Promise<{ value: string; inheritedValue: string; overridden: boolean }>;
+        key: K,
+    ): Promise<{ value: SettingValues[K]; inheritedValue: SettingValues[K]; overridden: boolean }>;
     async function read(target: SettingsScope, key: ConfigKey = 'ai.model') {
-        let inheritedValue: string | boolean = defaults[key];
-        if (target.scope !== 'global')
-            inheritedValue = (await overrides({ scope: 'global' }))[key] ?? inheritedValue;
-        const value = (await overrides(target))[key];
-        return { value: value ?? inheritedValue, inheritedValue, overridden: value !== undefined };
+        const all = await readAll(target);
+        return all.get(key);
     }
 
     async function resolve(chatId: number, userId: number) {
@@ -150,10 +217,10 @@ export function createSettings(db: Db, options: SettingsOptions) {
         return { ...values, model: values['ai.model'] };
     }
 
-    async function setOption<K extends keyof Values>(
+    async function setOption<K extends ConfigKey>(
         target: SettingsScope,
         key: K,
-        value: Values[K],
+        value: SettingValues[K],
     ) {
         if (target.scope === 'user' && key === 'javascriptEnabled')
             throw new Error('JavaScript is a chat setting');
@@ -168,7 +235,7 @@ export function createSettings(db: Db, options: SettingsOptions) {
             });
     }
 
-    async function resetOption(target: SettingsScope, key: keyof Values) {
+    async function resetOption(target: SettingsScope, key: ConfigKey) {
         const id = identity(target);
         await db
             .delete(schema.settings)
@@ -181,24 +248,43 @@ export function createSettings(db: Db, options: SettingsOptions) {
             );
     }
 
-    async function apply(target: SettingsScope, operations: readonly ModelOperation[]) {
+    function parseOperation(
+        target: SettingsScope,
+        operation: { key: string; value?: unknown; reset?: true },
+    ): { ok: true; operation: SettingOperation } | { ok: false; error: string; status: 400 | 403 } {
+        const keyResult = z.enum(configKeys).safeParse(operation.key);
+        if (!keyResult.success) return { ok: false, error: 'Unknown setting', status: 400 };
+        const key = keyResult.data;
+        if (target.scope === 'user' && chatOnlyConfigKeySet.has(key)) {
+            return { ok: false, error: 'Forbidden', status: 403 };
+        }
+        if (operation.reset) {
+            return { ok: true, operation: { key, reset: true } };
+        }
+        const parsed = settingSchema.shape[key].safeParse(operation.value);
+        if (!parsed.success) {
+            const message =
+                key === 'ai.model' || key === 'ai.characterNamesModel'
+                    ? 'Invalid model'
+                    : 'Invalid setting';
+            return { ok: false, error: message, status: 400 };
+        }
+        // SAFETY: parsed.data is validated by settingSchema.shape[key].
+        return { ok: true, operation: { key, value: parsed.data } as SettingOperation };
+    }
+
+    async function apply(target: SettingsScope, operations: readonly SettingOperation[]) {
         const id = identity(target);
+        const validated: SettingOperation[] = [];
 
         for (const operation of operations) {
-            if (
-                !(operation.key in promptDefaults) &&
-                operation.key !== 'ai.model' &&
-                operation.key !== 'ai.characterNamesModel' &&
-                operation.key !== 'javascriptEnabled'
-            )
-                throw new Error('Unknown setting');
-            if (target.scope === 'user' && operation.key === 'javascriptEnabled')
-                throw new Error('JavaScript is a chat setting');
-            if (!('reset' in operation)) settingSchema.shape[operation.key].parse(operation.value);
+            const result = parseOperation(target, operation);
+            if (!result.ok) throw new Error(result.error);
+            validated.push(result.operation);
         }
 
         await db.transaction(async (tx) => {
-            for (const operation of operations) {
+            for (const operation of validated) {
                 if ('reset' in operation) {
                     await tx
                         .delete(schema.settings)
@@ -230,6 +316,8 @@ export function createSettings(db: Db, options: SettingsOptions) {
         models,
         resolve,
         read,
+        readAll,
+        parseOperation,
         apply,
         setOption,
         resetOption,

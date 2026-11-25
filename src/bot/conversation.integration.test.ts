@@ -71,6 +71,7 @@ async function appFixture(limits: BudgetLimits, contextWindow?: number) {
             migrationsSchema: schema,
         });
         const sent: { chatId: number | string; text: string; options: object }[] = [];
+        const chatActions: { chatId: number | string; action: string; options: object }[] = [];
         const deleted: number[] = [];
         const resetChats: number[] = [];
         const telegram: TelegramFailures = {};
@@ -100,6 +101,12 @@ async function appFixture(limits: BudgetLimits, contextWindow?: number) {
 
                 if (request.url.endsWith('/deleteMessage')) {
                     deleted.push((await request.json()).message_id);
+                    return Response.json({ ok: true, result: true });
+                }
+
+                if (request.url.endsWith('/sendChatAction')) {
+                    const { chat_id: chatId, action, ...options } = await request.json();
+                    chatActions.push({ chatId, action, options });
                     return Response.json({ ok: true, result: true });
                 }
 
@@ -178,6 +185,7 @@ async function appFixture(limits: BudgetLimits, contextWindow?: number) {
             db,
             faux,
             sent,
+            chatActions,
             deleted,
             resetChats,
             telegram,
@@ -559,7 +567,7 @@ test.skipIf(!databaseUrl)(
     async () => {
         await withApp(async ({ faux, sent, processUpdate }) => {
             await processUpdate(update(1000, '/character'));
-            expect(sent.at(-1)?.text).toContain('Character:');
+            expect(sent.at(-1)?.text).toContain('Персонаж:');
             expect(JSON.stringify(sent.at(-1)?.options)).toContain(
                 'switch_inline_query_current_chat',
             );
@@ -588,7 +596,7 @@ test.skipIf(!databaseUrl)(
                     from: { id: 43, is_bot: false, first_name: 'Bob' },
                 },
             });
-            expect(sent.at(-1)?.text).toContain('administrators');
+            expect(sent.at(-1)?.text).toContain('администратор');
 
             await processUpdate(update(5, '/character default'));
             let defaultContext = '';
@@ -692,12 +700,13 @@ test.skipIf(!databaseUrl)(
                 ]).toEqual([userRow?.inputTokens, userRow?.outputTokens, userRow?.cacheReadTokens]);
                 await processUpdate(update(2, 'slusha blocked', group));
                 expect(faux.state.callCount).toBe(1);
+                expect(sent.at(-1)?.text).toContain('/budget');
                 expect(await db.select().from(events).where(eq(events.updateId, 2))).toHaveLength(
                     1,
                 );
                 await processUpdate(update(3, '/budget', group));
-                expect(sent.at(-1)?.text).toContain('You: ▱▱▱▱▱▱▱▱▱▱ 0%');
-                expect(sent.at(-1)?.text).toContain('Chat: not configured');
+                expect(sent.at(-1)?.text).toContain('Вы: ▱▱▱▱▱▱▱▱▱▱ 0%');
+                expect(sent.at(-1)?.text).toContain('Чат: не ограничен');
             },
             { user: 1 },
         );
@@ -1408,6 +1417,33 @@ test.skipIf(!databaseUrl)(
             };
             await processUpdate(update(2, '/budget', group));
             expect((await db.select().from(chats))[0]?.sendBlocked).toBe(false);
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'sends typing indicators, serves /help, and switches UI responses with /language',
+    async () => {
+        await withApp(async ({ faux, sent, chatActions, processUpdate }) => {
+            await processUpdate(update(1, '/help', group));
+            expect(sent.at(-1)?.text).toContain('Команды:');
+
+            await processUpdate(update(2, '/language en', group));
+            expect(sent.at(-1)?.text).toBe('Language: en');
+
+            await processUpdate(update(3, '/help', group));
+            expect(sent.at(-1)?.text).toContain('Commands:');
+
+            faux.setResponses([fauxAssistantMessage('done')]);
+            await processUpdate({
+                update_id: 4,
+                message: { ...message(4, 'slusha think', group), message_thread_id: 7 },
+            });
+            expect(chatActions).toContainEqual({
+                chatId: group.id,
+                action: 'typing',
+                options: { message_thread_id: 7 },
+            });
         });
     },
 );

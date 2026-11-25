@@ -153,7 +153,9 @@ test.skipIf(!databaseUrl)(
                 fetch: async () => Response.json({ data: { name: 'Alice' } }),
             });
 
-            const response = fauxAssistantMessage('{"names":["Алиса","Alice"]}');
+            const response = fauxAssistantMessage(
+                '```json\n{"names":["Алиса","Alice","алиса","  "]}\n```',
+            );
             response.usage = { ...response.usage, input: 2, output: 3, cacheRead: 1 };
             let chosen = '';
             faux.setResponses([

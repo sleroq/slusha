@@ -68,6 +68,7 @@ test.skipIf(!databaseUrl)(
             expect((await settings.resolve(-1, 42))['ai.characterNamesModel']).toBe('c');
 
             let admin = false;
+            let memberChecks = 0;
             const handler = createConfigHandler({
                 db,
                 settings,
@@ -75,6 +76,7 @@ test.skipIf(!databaseUrl)(
                 adminIds: [99],
                 api: {
                     async getChatMember(chatId) {
+                        memberChecks++;
                         if (chatId === -2) return { status: 'left' };
                         if (admin) return { status: 'administrator' };
                         return { status: 'member' };
@@ -322,6 +324,48 @@ test.skipIf(!databaseUrl)(
                 ).status,
             ).toBe(200);
             expect((await settings.resolve(-1, 42)).model).toBe('a');
+
+            expect(
+                (
+                    await request('PUT', '', {
+                        scope: 'group',
+                        chatId: -1,
+                        operations: [
+                            { key: 'locale', value: 'uk' },
+                            { key: 'hateMode', value: true },
+                            { key: 'shellEnabled', value: false },
+                            { key: 'randomReplyProbability', value: 15 },
+                            { key: 'tendToReplyProbability', value: 75 },
+                            { key: 'tendToIgnoreProbability', value: 40 },
+                            { key: 'names', value: ['Slusha', 'Bot'] },
+                            { key: 'tendToReply', value: ['hello'] },
+                        ],
+                    })
+                ).status,
+            ).toBe(200);
+            expect(await settings.resolve(-1, 42)).toMatchObject({
+                locale: 'uk',
+                hateMode: true,
+                shellEnabled: false,
+                randomReplyProbability: 15,
+                tendToReplyProbability: 75,
+                tendToIgnoreProbability: 40,
+                names: ['Slusha', 'Bot'],
+                tendToReply: ['hello'],
+            });
+            expect(
+                (
+                    await request('PUT', '', {
+                        scope: 'personal',
+                        operations: [{ key: 'names', value: ['custom'] }],
+                    })
+                ).status,
+            ).toBe(403);
+
+            const checksBefore = memberChecks;
+            expect((await request('GET', '?scope=group&chatId=-1')).status).toBe(200);
+            expect(memberChecks).toBe(checksBefore);
+
             const expired = await sign(
                 { user: { id: 42, first_name: 'Test' } },
                 '123:secret',

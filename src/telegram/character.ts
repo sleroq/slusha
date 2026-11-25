@@ -4,6 +4,8 @@ import type { CallbackQuery, InlineQuery, InlineQueryResultArticle } from 'gramm
 import { pageSize, type Characters } from '../characters';
 import type { Db } from '../db/client';
 import { chats } from '../db/schema';
+import { t } from '../i18n';
+import type { Settings } from '../settings';
 
 export function callbackChatId(data: string | undefined) {
     const match = /^set (-?\d+) (?:default|\d+)$/.exec(data ?? '');
@@ -17,9 +19,13 @@ function searchButton(chatId: number, query = '') {
     return `@${chatId} ${query}`.slice(0, 256);
 }
 
-function keyboard(chatId: number, selectedId?: number) {
-    const result = new InlineKeyboard().switchInlineCurrent('Search', searchButton(chatId));
-    if (selectedId !== undefined) result.text('Return to default', `set ${chatId} default`);
+function keyboard(locale: string, chatId: number, selectedId?: number) {
+    const result = new InlineKeyboard().switchInlineCurrent(
+        t(locale, 'character-search-button'),
+        searchButton(chatId),
+    );
+    if (selectedId !== undefined)
+        result.text(t(locale, 'character-return-default'), `set ${chatId} default`);
     return result;
 }
 
@@ -27,20 +33,28 @@ export function createCharacterHandler({
     db,
     api,
     characters,
+    settings,
     adminIds,
 }: {
     db: Db;
     api: Api;
     characters?: Characters;
+    settings?: Settings;
     adminIds: readonly number[];
 }) {
-    async function current(chatId: number) {
-        if (!characters) return api.sendMessage(chatId, 'Character selection is unavailable.');
+    async function localeFor(chatId: number, userId: number) {
+        if (!settings) return 'en';
+        return (await settings.resolve(chatId, userId)).locale;
+    }
+
+    async function current(chatId: number, userId = 0) {
+        const locale = await localeFor(chatId, userId);
+        if (!characters) return api.sendMessage(chatId, t(locale, 'character-unavailable'));
         const selected = await characters.get(chatId);
         return api.sendMessage(
             chatId,
-            `Character: ${selected?.name.slice(0, 4000) ?? 'Слюша'}\nSearch Chub.ai for a character.`,
-            { reply_markup: keyboard(chatId, selected?.id) },
+            t(locale, 'character-current', { name: selected?.name.slice(0, 4000) ?? 'Слюша' }),
+            { reply_markup: keyboard(locale, chatId, selected?.id) },
         );
     }
 
@@ -48,14 +62,22 @@ export function createCharacterHandler({
         const words = query.query.trim().split(/\s+/);
         const match = /^@(-?\d+)$/.exec(words.shift() ?? '');
         const chatId = Number(match?.[1]);
+        const validChat = Boolean(match && Number.isSafeInteger(chatId) && chatId !== 0);
+        const locale = validChat ? await localeFor(chatId, query.from.id) : 'en';
 
         function article(id: string, title: string, text: string): InlineQueryResultArticle {
             return { type: 'article', id, title, input_message_content: { message_text: text } };
         }
-        if (!match || !Number.isSafeInteger(chatId) || chatId === 0 || !characters) {
+        if (!validChat || !characters) {
             await api.answerInlineQuery(
                 query.id,
-                [article('help', 'Open character search from a chat', 'Use /character to search.')],
+                [
+                    article(
+                        'help',
+                        t(locale, 'character-inline-help-title'),
+                        t(locale, 'character-inline-help-text'),
+                    ),
+                ],
                 { cache_time: 0, is_personal: true },
             );
             return;
@@ -78,20 +100,24 @@ export function createCharacterHandler({
         const search = terms.join(' ');
         const header = article(
             'header',
-            'Search Chub.ai',
-            'Search Chub.ai characters. Add /nsfw to include NSFW results.',
+            t(locale, 'character-inline-header-title'),
+            t(locale, 'character-inline-header-text'),
         );
-        header.description = 'Add /nsfw to include NSFW results';
+        header.description = t(locale, 'character-inline-header-desc');
         header.reply_markup = new InlineKeyboard().switchInlineCurrent(
-            'Search',
+            t(locale, 'character-search-button'),
             searchButton(chatId, search),
         );
         let results: Awaited<ReturnType<Characters['search']>>;
         try {
             results = await characters.search(search, page, excludeNsfw);
         } catch {
-            const error = article('error', 'Search failed', 'Could not search Chub.ai.');
-            error.reply_markup = keyboard(chatId);
+            const error = article(
+                'error',
+                t(locale, 'character-inline-error-title'),
+                t(locale, 'character-search-error'),
+            );
+            error.reply_markup = keyboard(locale, chatId);
             await api.answerInlineQuery(query.id, [error], { cache_time: 0, is_personal: true });
             return;
         }
@@ -108,21 +134,32 @@ export function createCharacterHandler({
             card.description = character.description.slice(0, 256);
             if (/^https:\/\//i.test(character.avatar)) card.thumbnail_url = character.avatar;
             const data = `set ${chatId} ${character.id}`;
-            const actions = keyboard(chatId);
-            if (new TextEncoder().encode(data).length <= 64) actions.text('Set character', data);
+            const actions = keyboard(locale, chatId);
+            if (new TextEncoder().encode(data).length <= 64)
+                actions.text(t(locale, 'character-set-button'), data);
             card.reply_markup = actions;
             cards.push(card);
         }
 
         if (!results.length)
-            cards.push(article('empty', 'No characters found', 'Try a different search.'));
+            cards.push(
+                article(
+                    'empty',
+                    t(locale, 'character-inline-empty-title'),
+                    t(locale, 'character-inline-empty-text'),
+                ),
+            );
         if (results.length === pageSize) {
             let next = `/p ${page + 1} `;
             if (!excludeNsfw) next += '/nsfw ';
             next += search;
-            const more = article('next', 'Next page', 'Continue searching Chub.ai.');
+            const more = article(
+                'next',
+                t(locale, 'character-inline-next-title'),
+                t(locale, 'character-inline-next-text'),
+            );
             more.reply_markup = new InlineKeyboard().switchInlineCurrent(
-                'Next page',
+                t(locale, 'character-inline-next-title'),
                 searchButton(chatId, next),
             );
             cards.push(more);
@@ -131,9 +168,10 @@ export function createCharacterHandler({
     }
 
     async function callback(query: CallbackQuery) {
-        let answer = 'Invalid character action.';
+        const chatId = callbackChatId(query.data);
+        const locale = chatId !== undefined ? await localeFor(chatId, query.from.id) : 'en';
+        let answer = t(locale, 'character-invalid-action');
         try {
-            const chatId = callbackChatId(query.data);
             const value = query.data?.split(' ')[2];
             if (chatId !== undefined && value && characters) {
                 const [chat] = await db
@@ -150,36 +188,43 @@ export function createCharacterHandler({
                     authorized = member.status === 'creator' || member.status === 'administrator';
                 }
 
-                if (!chat) answer = 'Chat not found.';
-                else if (!authorized) answer = 'Only chat administrators can change the character.';
+                if (!chat) answer = t(locale, 'character-chat-not-found');
+                else if (!authorized) answer = t(locale, 'character-admin-only');
                 else {
                     const previous = await characters.get(chatId);
                     if (value === 'default') {
                         await characters.clear(chatId);
-                        const actions = keyboard(chatId);
+                        const actions = keyboard(locale, chatId);
                         if (previous)
                             actions.text(
-                                `Restore ${previous.name}`.slice(0, 64),
+                                t(locale, 'character-restore-button', {
+                                    name: previous.name,
+                                }).slice(0, 64),
                                 `set ${chatId} ${previous.id}`,
                             );
-                        answer = 'Default character selected.';
+                        answer = t(locale, 'character-default-selected');
                         await api.sendMessage(
                             chatId,
-                            `${query.from.first_name} restored the default character.`,
+                            t(locale, 'character-user-restored-default', {
+                                user: query.from.first_name,
+                            }),
                             { reply_markup: actions },
                         );
                     } else {
                         const id = Number(value);
                         if (Number.isSafeInteger(id) && id > 0) {
                             const selected = await characters.select(chatId, id, query.from.id);
-                            answer = `Character selected: ${selected.name}`.slice(0, 200);
+                            answer = t(locale, 'character-selected', { name: selected.name }).slice(
+                                0,
+                                200,
+                            );
                             await api.sendMessage(
                                 chatId,
-                                `${query.from.first_name} selected ${selected.name}.`.slice(
-                                    0,
-                                    4096,
-                                ),
-                                { reply_markup: keyboard(chatId, selected.id) },
+                                t(locale, 'character-user-selected', {
+                                    user: query.from.first_name,
+                                    name: selected.name,
+                                }).slice(0, 4096),
+                                { reply_markup: keyboard(locale, chatId, selected.id) },
                             );
                         }
                     }
@@ -187,7 +232,7 @@ export function createCharacterHandler({
             }
         } catch (error) {
             console.error('Character action failed', error);
-            answer = 'Could not change the character.';
+            answer = t(locale, 'character-change-failed');
         }
 
         await api.answerCallbackQuery(query.id, { text: answer });

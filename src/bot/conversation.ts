@@ -12,13 +12,16 @@ import {
 import { characterInstructions, type Characters } from '../characters';
 import type { Db } from '../db/client';
 import { chatMembers, chats, conversations, events, optOuts, users } from '../db/schema';
+import { isSupportedLocale, t } from '../i18n';
 import type { Settings } from '../settings';
 import { imageFile } from '../telegram/messages';
 import { callbackChatId, createCharacterHandler } from '../telegram/character';
 import { createTelegramDelivery, PermanentTelegramError } from '../telegram/delivery';
 import type { Budgets } from './budget';
-import { shouldReply } from './reply-policy';
+import { replyReason } from './reply-policy';
 const groupReplyAgeMs = 15 * 60 * 1000;
+const typingIntervalMs = 4000;
+const budgetNoticeCooldownMs = 5 * 60 * 1000;
 
 class ImageUnavailableError extends Error {}
 
@@ -99,10 +102,25 @@ function ref(messageId: number) {
     return `m${messageId}`;
 }
 
-function budgetBar(remaining: number | null) {
-    if (remaining === null) return 'not configured';
+function budgetBar(locale: string, remaining: number | null) {
+    if (remaining === null) return t(locale, 'budget-not-configured');
     const filled = Math.round(remaining / 10);
     return `${'▰'.repeat(filled)}${'▱'.repeat(10 - filled)} ${Math.round(remaining)}%`;
+}
+
+async function withTyping<T>(api: Api, key: AgentKey, work: () => Promise<T>): Promise<T> {
+    function send() {
+        const actionOptions = key.topicId ? { message_thread_id: key.topicId } : undefined;
+        void api.sendChatAction(key.chatId, 'typing', actionOptions).catch(() => {});
+    }
+    send();
+    const timer = setInterval(send, typingIntervalMs);
+    timer.unref();
+    try {
+        return await work();
+    } finally {
+        clearInterval(timer);
+    }
 }
 
 function isCommand(message: { text?: string; caption?: string }) {
@@ -252,6 +270,7 @@ export function createConversationHandler(options: Options) {
     const { db, api, settings, sessions } = options;
     const delivery = createTelegramDelivery(db, api);
     const characterHandler = createCharacterHandler(options);
+    const budgetNotices = new Map<string, number>();
 
     async function rememberMessage(updateId: number, message: Message, kind: 'message' | 'edit') {
         const prior = await savedEvent(db, updateId);
@@ -413,6 +432,11 @@ export function createConversationHandler(options: Options) {
         const name = command(message);
         const userId = message.from?.id;
         if (!userId) return;
+        const resolved = await settings.resolve(key.chatId, userId);
+        const locale = resolved.locale;
+        const topicOptions: Parameters<Api['sendMessage']>[2] | undefined = key.topicId
+            ? { message_thread_id: key.topicId }
+            : undefined;
 
         if (name === '/optout') {
             await db.transaction(async (tx) => {
@@ -453,22 +477,28 @@ export function createConversationHandler(options: Options) {
             for (const [topicId, ids] of topics) {
                 await sessions.redact({ chatId: key.chatId, topicId }, ids, String(event.updateId));
             }
-            await delivery.send(key.chatId, 'You are opted out in this chat.');
+            await delivery.send(key.chatId, t(locale, 'optout-done'), topicOptions);
         } else if (name === '/optin') {
             await db
                 .delete(optOuts)
                 .where(and(eq(optOuts.chatId, key.chatId), eq(optOuts.userId, userId)));
-            await delivery.send(key.chatId, 'You are opted in in this chat.');
+            await delivery.send(key.chatId, t(locale, 'optin-done'), topicOptions);
         } else if (name === '/budget') {
             const remaining = await options.budgets.status(key.chatId, userId);
             await delivery.send(
                 key.chatId,
-                `Weekly budget remaining:\nYou: ${budgetBar(remaining.user)}\nChat: ${budgetBar(remaining.chat)}`,
+                t(locale, 'budget-status', {
+                    user: budgetBar(locale, remaining.user),
+                    chat: budgetBar(locale, remaining.chat),
+                }),
+                topicOptions,
             );
+        } else if (name === '/help') {
+            await delivery.send(key.chatId, t(locale, 'help'), topicOptions);
         } else if (name === '/character') {
             const args = messageText(message).trim().split(/\s+/).slice(1);
             if (!options.characters) {
-                await delivery.send(key.chatId, 'Character selection is unavailable.');
+                await delivery.send(key.chatId, t(locale, 'character-unavailable'), topicOptions);
             } else if (args[0] === 'search' && args.length > 1) {
                 let text: string;
                 try {
@@ -477,76 +507,87 @@ export function createConversationHandler(options: Options) {
                         results
                             .map((item) => `${item.id}: ${item.name}`)
                             .join('\n')
-                            .slice(0, 4000) || 'No characters found.';
+                            .slice(0, 4000) || t(locale, 'character-none-found');
                 } catch {
-                    text = 'Could not search Chub.ai.';
+                    text = t(locale, 'character-search-error');
                 }
-                await delivery.send(key.chatId, text);
+                await delivery.send(key.chatId, text, topicOptions);
             } else if (args[0] === 'set' || args[0] === 'default') {
                 if (!(await admin(message))) {
-                    await delivery.send(key.chatId, 'Only chat administrators can do this.');
+                    await delivery.send(key.chatId, t(locale, 'admin-only'), topicOptions);
                     return;
                 }
                 if (args[0] === 'default') {
                     await options.characters.clear(key.chatId);
-                    await delivery.send(key.chatId, 'The default character is active.');
+                    await delivery.send(
+                        key.chatId,
+                        t(locale, 'character-default-active'),
+                        topicOptions,
+                    );
                 } else {
                     const id = Number(args[1]);
                     if (!Number.isSafeInteger(id) || id <= 0) {
-                        await delivery.send(key.chatId, 'Use /character set <id>.');
+                        await delivery.send(
+                            key.chatId,
+                            t(locale, 'character-set-usage'),
+                            topicOptions,
+                        );
                         return;
                     }
                     let text: string;
                     try {
                         const selected = await options.characters.select(key.chatId, id, userId);
-                        text = `Character selected: ${selected.name}`;
+                        text = t(locale, 'character-selected', { name: selected.name });
                     } catch {
-                        text = 'Could not select that character.';
+                        text = t(locale, 'character-select-error');
                     }
-                    await delivery.send(key.chatId, text);
+                    await delivery.send(key.chatId, text, topicOptions);
                 }
             } else {
-                await characterHandler.current(key.chatId);
+                await characterHandler.current(key.chatId, userId);
             }
         } else if (name === '/language' || name === '/hatemode' || name === '/shell') {
             if (!(await admin(message))) {
-                await delivery.send(key.chatId, 'Only chat administrators can do this.');
+                await delivery.send(key.chatId, t(locale, 'admin-only'), topicOptions);
                 return;
             }
             const target = { scope: 'chat', chatId: key.chatId } as const;
             if (name === '/language') {
-                const locale = messageText(message).trim().split(/\s+/)[1];
-                if (!locale || !['ru', 'en', 'uk', 'pt', 'hi', 'id'].includes(locale)) {
-                    await delivery.send(key.chatId, 'Use /language ru, en, uk, pt, hi, or id.');
+                const nextLocale = messageText(message).trim().split(/\s+/)[1];
+                if (!nextLocale || !isSupportedLocale(nextLocale)) {
+                    await delivery.send(key.chatId, t(locale, 'language-usage'), topicOptions);
                     return;
                 }
-                await settings.setOption(target, 'locale', locale);
-                await delivery.send(key.chatId, `Language: ${locale}`);
+                await settings.setOption(target, 'locale', nextLocale);
+                await delivery.send(
+                    key.chatId,
+                    t(nextLocale, 'language-set', { locale: nextLocale }),
+                    topicOptions,
+                );
             } else if (name === '/shell') {
                 const mode = messageText(message).trim().split(/\s+/)[1];
                 if (mode !== 'on' && mode !== 'off') {
-                    await delivery.send(key.chatId, 'Use /shell on or /shell off.');
+                    await delivery.send(key.chatId, t(locale, 'shell-usage'), topicOptions);
                     return;
                 }
                 await settings.setOption(target, 'shellEnabled', mode === 'on');
-                await delivery.send(key.chatId, `Shell ${mode}.`);
+                await delivery.send(key.chatId, t(locale, 'shell-set', { mode }), topicOptions);
             } else {
-                const current = await settings.resolve(key.chatId, userId);
-                await settings.setOption(target, 'hateMode', !current.hateMode);
-                if (current.hateMode) await delivery.send(key.chatId, 'Hatemode off.');
-                else await delivery.send(key.chatId, 'Hatemode on.');
+                await settings.setOption(target, 'hateMode', !resolved.hateMode);
+                await delivery.send(
+                    key.chatId,
+                    t(locale, resolved.hateMode ? 'hatemode-off' : 'hatemode-on'),
+                    topicOptions,
+                );
             }
         } else if (name === '/forget' || name === '/lobotomy') {
             if (!(await admin(message))) {
-                await delivery.send(key.chatId, 'Only chat administrators can do this.');
+                await delivery.send(key.chatId, t(locale, 'admin-only'), topicOptions);
                 return;
             }
             if (name === '/lobotomy') {
                 if (messageText(message).trim().split(/\s+/)[1] !== 'confirm') {
-                    await delivery.send(
-                        key.chatId,
-                        'Send /lobotomy confirm to reset the session and delete the chat workspace.',
-                    );
+                    await delivery.send(key.chatId, t(locale, 'lobotomy-confirm'), topicOptions);
                     return;
                 }
                 try {
@@ -554,7 +595,8 @@ export function createConversationHandler(options: Options) {
                 } catch {
                     await delivery.send(
                         key.chatId,
-                        'Could not delete the chat workspace; the session was not reset.',
+                        t(locale, 'lobotomy-reset-failed'),
+                        topicOptions,
                     );
                     return;
                 }
@@ -589,19 +631,25 @@ export function createConversationHandler(options: Options) {
                         eq(conversations.topicId, key.topicId),
                     ),
                 );
-            await delivery.send(key.chatId, 'Session reset.');
+            await delivery.send(key.chatId, t(locale, 'session-reset'), topicOptions);
         } else if (name === '/start') {
-            const { startMessage } = await settings.resolve(key.chatId, userId);
+            const { startMessage } = resolved;
             if (options.webAppUrl && message.chat.type === 'private') {
                 await delivery.send(key.chatId, startMessage, {
+                    ...topicOptions,
                     reply_markup: {
                         inline_keyboard: [
-                            [{ text: 'Настройки', web_app: { url: options.webAppUrl } }],
+                            [
+                                {
+                                    text: t(locale, 'settings-button'),
+                                    web_app: { url: options.webAppUrl },
+                                },
+                            ],
                         ],
                     },
                 });
             } else {
-                await delivery.send(key.chatId, startMessage);
+                await delivery.send(key.chatId, startMessage, topicOptions);
             }
         }
     }
@@ -646,26 +694,47 @@ export function createConversationHandler(options: Options) {
             return;
 
         const key = { chatId: event.chatId, topicId: event.topicId };
+        const topicOptions: Parameters<Api['sendMessage']>[2] | undefined = key.topicId
+            ? { message_thread_id: key.topicId }
+            : undefined;
         const effective = await settings.resolve(key.chatId, message.from.id);
+        const locale = effective.locale;
         const character = await options.characters?.get(key.chatId);
         const replySettings = { ...effective, names: [...effective.names] };
         if (character) replySettings.names.push(character.name, ...(character.names ?? []));
-        if (
-            !shouldReply(
-                message,
-                { id: options.botId, username: options.botUsername },
-                replySettings,
-            )
-        )
+        const reason = replyReason(
+            message,
+            { id: options.botId, username: options.botUsername },
+            replySettings,
+        );
+        if (!reason) return;
+        const budget = await options.budgets.status(key.chatId, message.from.id);
+        if (budget.user === 0 || budget.chat === 0) {
+            if (reason === 'private' || reason === 'direct' || reason === 'mention') {
+                const noticeKey = `${key.chatId}:${message.from.id}`;
+                const lastNoticed = budgetNotices.get(noticeKey) ?? 0;
+                if (
+                    Date.now() - lastNoticed >= budgetNoticeCooldownMs &&
+                    (await delivery.canSend(key.chatId, key.topicId))
+                ) {
+                    if (budgetNotices.size > 5000) budgetNotices.clear();
+                    budgetNotices.set(noticeKey, Date.now());
+                    await delivery.send(
+                        key.chatId,
+                        t(
+                            locale,
+                            budget.user === 0 ? 'budget-user-exhausted' : 'budget-chat-exhausted',
+                        ),
+                        topicOptions,
+                    );
+                }
+            }
             return;
-        if (!(await options.budgets.permits(key.chatId, message.from.id))) return;
+        }
         if (!(await delivery.canSend(key.chatId, key.topicId))) return;
         const { model } = effective;
         if (imageFile(message) && !options.imageModels.has(model)) {
-            await delivery.send(
-                key.chatId,
-                'The selected model cannot process images. Choose an image-capable model in settings.',
-            );
+            await delivery.send(key.chatId, t(locale, 'image-model-unsupported'), topicOptions);
             return;
         }
         let current = await cursor(key);
@@ -737,7 +806,8 @@ export function createConversationHandler(options: Options) {
             ) {
                 await delivery.send(
                     key.chatId,
-                    'This conversation contains images the selected model cannot process. Choose an image-capable model or use /forget.',
+                    t(locale, 'image-history-unsupported'),
+                    topicOptions,
                 );
                 return;
             }
@@ -822,10 +892,7 @@ export function createConversationHandler(options: Options) {
                 (row) => row.kind === 'message' && imageFile(storedMessage.parse(row.payload)),
             )
         ) {
-            await delivery.send(
-                key.chatId,
-                'This conversation contains images the selected model cannot process. Choose an image-capable model or use /forget.',
-            );
+            await delivery.send(key.chatId, t(locale, 'image-history-unsupported'), topicOptions);
             return;
         }
         for (const row of prior) {
@@ -872,16 +939,18 @@ export function createConversationHandler(options: Options) {
             const images = await image(event, model);
             await options.budgets.reconcile(key, await sessions.usage(key));
             await options.budgets.start(key, event.id);
-            const result = await sessions.run(key, {
-                requestId: String(updateId),
-                eventId: event.id,
-                generation: current.generation,
-                model,
-                text: format(event),
-                images,
-                instructions,
-                shellEnabled: effective.shellEnabled,
-            });
+            const result = await withTyping(api, key, () =>
+                sessions.run(key, {
+                    requestId: String(updateId),
+                    eventId: event.id,
+                    generation: current.generation,
+                    model,
+                    text: format(event),
+                    images,
+                    instructions,
+                    shellEnabled: effective.shellEnabled,
+                }),
+            );
             const [reply] = await db
                 .select({ id: events.id })
                 .from(events)
@@ -903,21 +972,19 @@ export function createConversationHandler(options: Options) {
                 );
             await options.budgets.record(key, message.from.id, event.id, result.cumulativeUsage);
             if (result.settlement.status !== 'done') {
-                await delivery.send(key.chatId, 'Could not generate a reply. Please try again.');
+                await delivery.send(key.chatId, t(locale, 'reply-failed'), topicOptions);
             }
         } catch (error) {
             if (error instanceof UnsupportedImageModelError) {
                 await options.budgets.abandon(key);
                 await delivery.send(
                     key.chatId,
-                    'This session contains images the selected model cannot process. Choose an image-capable model or use /forget.',
+                    t(locale, 'image-session-unsupported'),
+                    topicOptions,
                 );
             } else if (error instanceof ImageUnavailableError) {
                 await options.budgets.abandon(key);
-                await delivery.send(
-                    key.chatId,
-                    'This image is no longer available or exceeds the 20 MB limit.',
-                );
+                await delivery.send(key.chatId, t(locale, 'image-unavailable'), topicOptions);
             } else {
                 throw error;
             }

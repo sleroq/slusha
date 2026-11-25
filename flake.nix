@@ -43,6 +43,7 @@
               ./bun.lock
               ./tsconfig.json
               ./src
+              ./locales
               ./shared
               ./web/package.json
               ./web/tsconfig.json

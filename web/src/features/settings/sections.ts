@@ -42,7 +42,7 @@ export const sections = [
     {
         id: 'tools',
         title: 'Tools',
-        keys: ['javascriptEnabled'],
+        keys: ['shellEnabled', 'javascriptEnabled'],
     },
     {
         id: 'prompts',
@@ -61,8 +61,8 @@ export const sections = [
     },
     {
         id: 'language-and-reactions',
-        title: 'Language and reactions',
-        keys: ['locale', 'blacklistedReactions', 'nepons'],
+        title: 'Language and behavior',
+        keys: ['locale', 'hateMode', 'blacklistedReactions', 'nepons'],
     },
 ] as const;
 
@@ -89,6 +89,8 @@ export function titleFor(key: string) {
             nepons: 'Fallback replies',
             blacklistedReactions: 'Blocked reactions',
             locale: 'Language',
+            hateMode: 'Hate mode',
+            shellEnabled: 'Allow shell execution',
             javascriptEnabled: 'Allow JavaScript execution',
         }),
     );

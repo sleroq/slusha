@@ -652,8 +652,11 @@ function SettingsApp(props: SettingsAppProps) {
                         validation={session.validation()}
                         resetKeys={session.resetKeys()}
                         onChange={session.updateField}
+                        onRaw={session.updateRaw}
+                        inputValue={session.draft.inputValue}
                         onReset={requestReset}
                         onCancelReset={session.cancelReset}
+                        isDirty={session.draft.isDirty}
                         onScope={openChats}
                         onGlobal={() => requestSelection({ scope: 'global' })}
                         onPrompts={() => routeTo(props.route.selection!, 'section', 'prompts')}

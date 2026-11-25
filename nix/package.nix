@@ -55,7 +55,7 @@ let
     '';
     installPhase = ''
       mkdir -p "$out/share/slusha" "$out/bin"
-      cp -R node_modules src shared packages web package.json "$out/share/slusha/"
+      cp -R node_modules src locales shared packages web package.json "$out/share/slusha/"
       makeWrapper ${bun}/bin/bun "$out/bin/slusha" \
         --chdir "$out/share/slusha" \
         --add-flags "--no-install src/main.ts"

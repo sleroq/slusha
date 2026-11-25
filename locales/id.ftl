@@ -1,146 +1,68 @@
-# Start message
-start-msg = Halo! Saya Slusha, bot genius.
+admin-only = Perintah ini hanya untuk admin chat.
+settings-button = Pengaturan
+optout-done = Anda telah menonaktifkan pengiriman pesan baru Anda ke AI di chat ini.
+optin-done = Anda telah mengaktifkan kembali pengiriman pesan Anda di chat ini.
+budget-not-configured = tidak diatur
+budget-status = Sisa batas mingguan:
+    Anda: { $user }
+    Chat: { $chat }
+budget-user-exhausted = Batas mingguan Anda telah habis. Gunakan /budget untuk memeriksa status.
+budget-chat-exhausted = Batas mingguan chat ini telah habis. Gunakan /budget untuk memeriksa status.
+character-unavailable = Pemilihan karakter tidak tersedia.
+character-none-found = Tidak ada karakter ditemukan.
+character-search-error = Tidak dapat mencari di Chub.ai.
+character-default-active = Karakter default aktif.
+character-set-usage = Gunakan /character set <id>.
+character-selected = Karakter dipilih: { $name }
+character-select-error = Tidak dapat memilih karakter tersebut.
+character-current = Karakter: { $name }
+    Cari karakter di Chub.ai.
+character-search-button = Cari
+character-return-default = Kembali ke default
+character-restore-button = Pulihkan { $name }
+character-inline-help-title = Buka pencarian karakter dari sebuah chat
+character-inline-help-text = Gunakan /character untuk mencari.
+character-inline-header-title = Cari di Chub.ai
+character-inline-header-text = Cari karakter di Chub.ai. Tambahkan /nsfw untuk hasil NSFW.
+character-inline-header-desc = Tambahkan /nsfw untuk hasil NSFW
+character-inline-error-title = Pencarian gagal
+character-inline-empty-title = Tidak ada karakter ditemukan
+character-inline-empty-text = Coba pencarian lain.
+character-inline-next-title = Halaman berikutnya
+character-inline-next-text = Lanjutkan pencarian di Chub.ai.
+character-set-button = Pilih karakter
+character-invalid-action = Tindakan tidak valid.
+character-chat-not-found = Chat tidak ditemukan.
+character-admin-only = Hanya admin chat yang dapat mengganti karakter.
+character-default-selected = Karakter default dipilih.
+character-user-restored-default = { $user } mengembalikan karakter default.
+character-user-selected = { $user } memilih { $name }.
+character-change-failed = Tidak dapat mengganti karakter.
+language-usage = Gunakan /language ru, en, uk, pt, hi, atau id.
+language-set = Bahasa: { $locale }
+shell-usage = Gunakan /shell on atau /shell off.
+shell-set = Shell: { $mode }.
+hatemode-on = Hatemode aktif.
+hatemode-off = Hatemode nonaktif.
+lobotomy-confirm = Kirim /lobotomy confirm untuk mereset sesi dan menghapus file workspace chat.
+lobotomy-reset-failed = Tidak dapat menghapus file workspace; sesi tidak direset.
+session-reset = Sesi direset.
+image-model-unsupported = Model yang dipilih tidak mendukung gambar. Pilih model yang mendukung gambar di pengaturan.
+image-history-unsupported = Percakapan ini berisi gambar yang tidak didukung model terpilih. Pilih model lain atau gunakan /forget.
+image-session-unsupported = Sesi ini berisi gambar yang tidak didukung model terpilih. Pilih model lain atau gunakan /forget.
+image-unavailable = Gambar ini tidak lagi tersedia atau melebihi batas 20 MB.
+reply-failed = Tidak dapat membuat balasan. Silakan coba lagi.
+help = Perintah:
+    /start — sapaan dan pengaturan (di chat pribadi)
+    /help — tampilkan bantuan ini
+    /character — lihat, cari, atau ganti karakter
+    /budget — cek sisa batas mingguan
+    /optout — berhenti mengirim pesan baru Anda ke AI di chat ini
+    /optin — izinkan kembali pesan baru Anda
 
-# Admin commands
-admin-only = Perintah ini hanya untuk administrator chat
-history-cleared = Riwayat dibersihkan
-model-current = { $model }
-model-reset = Model direset
-model-set = Model diatur ke { $model }
-probability-updated = Probabilitas respons acak diperbarui
-probability-set = Probabilitas respons baru: { $probability }%
-
-# Context commands
-context-help = Lewatkan jumlah pesan yang akan saya ingat - `/context 16`
-    Nilai kecil memberikan respons yang lebih akurat, nilai besar meningkatkan memori. Maksimum 200.
-    Nilai saat ini - { $currentValue }. Lewatkan `default` untuk kembali ke jumlah pesan default (saat ini { $defaultValue }, tetapi dapat berubah dengan pembaruan)
-context-admin-only = Perintah ini hanya untuk administrator chat
-context-default-set = Jumlah pesan diatur ke nilai default ({ $defaultValue })
-context-invalid-number = Tidak mengerti jumlah pesan
-context-out-of-range = Jumlah pesan harus dari 1 sampai 200
-context-set = Jumlah pesan diatur ke { $count }
-
-# Random command
-random-help = Tentukan angka dari 0 sampai 50 untuk mengatur frekuensi respons acak: `/random <number>`
-    Saat ini diatur ke `{ $currentValue }`%
-    `/random default` - atur ke nilai default
-random-admin-only = Perintah ini hanya untuk administrator chat
-random-updated = Probabilitas respons acak diperbarui
-random-parse-error = Tidak bisa mengurai angka. Coba lagi
-random-set = Probabilitas respons baru: { $probability }%
-
-# Notes command
-summary-disabled = Ringkasan dan memori jangka panjang sementara dinonaktifkan.
-
-# Hate mode
-hate-mode-status = benci sekarang { $status }
-hate-mode-admin-only = Perintah ini hanya untuk administrator chat
-hate-mode-msg = Perintah ini hanya untuk administrator chat
-    Tapi jika ada, benci saat ini { $status }
-
-# Character commands
-character-search-help = Klik tombol pencarian untuk menemukan karakter, jangan masukkan di perintah
-
-character-current = Karakter saat ini: { $name }.
-character-search-error = Kesalahan mencari karakter, coba lagi
-character-search-no-results = Tidak ada yang ditemukan
-character-search-results = Karakter dari sini: https://venus.chub.ai/characters
-character-rate-limit = Terlalu sering
-character-invalid-chat-id = ID chat tidak valid
-character-not-member = Anda bukan anggota chat ini
-character-already-set = Slusha sudah diatur
-character-set = Slusha diatur
-character-invalid-id = ID karakter tidak valid
-character-already-exists = Karakter ini sudah diatur
-character-not-found = Tidak bisa mendapatkan karakter
-character-download-error = Kesalahan mengunduh karakter. Coba lagi
-character-names-help = Tulis varian nama "{ $characterName }", yang bisa digunakan pengguna sebagai panggilan untuk karakter ini. Varian harus dalam bahasa Rusia, Inggris, bentuk diminutif sayang dan bentuk serupa yang jelas.
-    Contoh: nama "Cute Slusha". Varian: ["Cute Slusha", "Slusha", "Слюша", "слюшаня", "слюшка", "шлюша", "слюш"]
-    Contoh: nama "Georgiy". Varian: ["Georgiy", "Georgie", "George", "Geordie", "Geo", "Егор", "Герасим", "Жора", "Жорка", "Жорочка", "Гошा", "Гошенька", "Гера", "Герочка", "Гога"]
-character-names-error = Kesalahan mendapatkan nama untuk karakter. Coba lagi
-character-names-set = Kesalahan mengatur nama untuk karakter. Coba lagi
-character-set-success = { $userName } mengatur karakter { $characterName }.
-    Nama karakter di chat: { $names }
-    
-    Mungkin perlu membersihkan memori (/lobotomy), jika ini mengganggu karakter baru.
-
-# Opt-out commands
-opt-out-users-list = Pengguna yang tidak dilihat Slusha:
-
-opt-out-confirm = <b>Slusha tidak akan melihat pesan Anda di chat ini lagi.</b>
-<span class="tg-spoiler">kecuali ketika pengguna lain langsung membalas pesan Anda menyebutkan Slusha</span>
-opt-out-button-return = Kembali
-opt-out-not-your-button = Bukan tombol Anda
-opt-out-status = Hurra, Slusha { $verb } melihat pesan Anda
-
-# Language commands
-language-specify-locale = Tentukan locale
-language-invalid-locale = Locale tidak valid
-language-already-set = Sudah diatur
-language-language-set = Bahasa diatur
-
-# API errors
-api-rate-limit = Membatasi tarif untuk Anda
-api-provider-block = Penyedia API melarang Anda merespons. Mungkin karena karakter: { $reason }
-
-# Private chat context
-private-chat-context = \n\nChat pribadi dengan { $userName } (@{ $userName })
-
-# Status words
-enabled = diaktifkan
-disabled = dinonaktifkan
-
-# Character names
-slusha-name = Slusha
-search = Cari
-
-# Character commands
-character-return-slusha = Kembali ke Slusha
-character-names-in-chat = Nama karakter di chat: { $names }
-character-find-from-chub = Temukan karakter dari Chub.ai untuk diatur di chat
-character-no-search = Tidak ada pencarian
-character-search-not-allowed = Anda tidak bisa mencari seperti itu, gunakan perintah /character
-character-open-search = Buka pencarian melalui perintah /character
-character-search-title = Cari berdasarkan nama karakter di Chub.ai
-character-search-error = Kesalahan mencari karakter, coba lagi
-character-search-error-text = Kesalahan mencari karakter
-character-nsfw-hint = Tip: tambahkan /nsfw ke query untuk menyertakan hasil nsfw
-character-source-link = Karakter dari sini: https://venus.chub.ai/characters
-character-nothing-found = Tidak ada yang ditemukan
-character-try-different-search = Coba cari yang lain
-character-set = Atur
-character-next-page = Halaman berikutnya
-character-click-next-page = Klik untuk membuka halaman berikutnya
-character-search-next-page = Cari - Halaman berikutnya
-character-invalid-chat-id = ID chat tidak valid
-character-not-member = Anda bukan anggota chat ini
-character-already-set = Slusha sudah diatur
-character-return-character = Kembali ke { $name }
-character-set-slusha = Slusha diatur
-character-user-returned-slusha = { $userName } mengembalikan Slusha
-character-downloading = Mengunduh...
-character-set-again = Atur lagi
-character-set-success = { $userName } mengatur karakter { $characterName }.
-    Nama karakter di chat: { $names }
-    
-    Mungkin perlu membersihkan memori (/lobotomy), jika ini mengganggu karakter baru.
-character-set-to = Karakter diatur ke { $name }
-
-# Opt-out commands
-opt-out-users-list = \n\n Pengguna yang tidak dilihat Slusha:\n
-opt-out-confirm = <b>Slusha tidak akan melihat pesan Anda di chat ini lagi.</b>
-<span class="tg-spoiler">kecuali ketika pengguna lain langsung membalas pesan Anda menyebutkan Slusha</span>
-opt-out-button-return = Kembali
-opt-out-not-your-button = Bukan tombol Anda
-opt-out-status = Hurra, Slusha { $verb } melihat pesan Anda
-again = lagi
-already = sudah
-
-# Nepons
-nepon-1 = tidak tahu..
-nepon-2 = tidak mau jawab sekarang sesuatu
-nepon-3 = akan pikir, mungkin kasih tahu nanti
-nepon-4 = Sesuatu tidak tahu hardcore, coba nanti
-nepon-5 = Santai, coba nanti
-
-# Usage window
+    Perintah admin:
+    /language <ru|en|uk|pt|hi|id> — atur bahasa chat
+    /hatemode — aktif/nonaktifkan hatemode
+    /shell <on|off> — aktif/nonaktifkan shell
+    /forget — mulai konteks percakapan baru
+    /lobotomy confirm — reset konteks dan hapus file workspace
