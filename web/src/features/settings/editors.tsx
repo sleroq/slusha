@@ -156,7 +156,9 @@ export function PersonalView(props: {
                                     <span id={labelId('ai.model')}>Model</span>
                                     <AdminBadge />
                                     <Show
-                                        when={model()!.overridden && !props.resetKeys.has('ai.model')}
+                                        when={
+                                            model()!.overridden && !props.resetKeys.has('ai.model')
+                                        }
                                     >
                                         <Button
                                             class="reset-button"

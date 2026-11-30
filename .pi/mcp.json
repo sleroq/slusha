@@ -1,10 +1,10 @@
 {
-  "mcpServers": {
-    "langfuse": {
-      "url": "https://metrics.divaltor.dev/api/public/mcp",
-      "headers": {
-        "Authorization": "Basic ${LANGFUSE_MCP_TOKEN}"
-      }
+    "mcpServers": {
+        "langfuse": {
+            "url": "https://metrics.divaltor.dev/api/public/mcp",
+            "headers": {
+                "Authorization": "Basic ${LANGFUSE_MCP_TOKEN}"
+            }
+        }
     }
-  }
 }

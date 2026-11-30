@@ -223,7 +223,7 @@ async function appFixture(
                 storage: await PostgresStorage.open(sql),
                 models,
                 actions,
-                readAgentFile: sandbox.readAgentFile,
+                readAgentFile: (key) => sandbox.readAgentFile(key),
                 telemetry: tracing?.telemetry,
                 reminders: {
                     source: (key) => reminderSource(db, settings, key),
@@ -2227,7 +2227,7 @@ test.skipIf(!databaseUrl)(
                 await snapshot();
                 now += 1;
                 const sessions = app.sessions;
-                const run = sessions.run;
+                const run = sessions.run.bind(sessions);
                 sessions.run = async (key, input) => {
                     // The old Telegram reply was seeded, but isn't a model generation.
                     expect(await sessions.shouldRotate(key, input.model)).toBe(false);

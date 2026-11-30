@@ -158,7 +158,7 @@ const reminderHandler = Promise.withResolvers<ReminderActions['fire']>();
 const sessions = await createAgentSessions({
     storage,
     models,
-    readAgentFile: sandbox.readAgentFile,
+    readAgentFile: (key) => sandbox.readAgentFile(key),
     actions: {
         ...actions,
         search: process.env.RADIUS_TOKEN ? createSearch(process.env.RADIUS_TOKEN) : undefined,

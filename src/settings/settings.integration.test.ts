@@ -189,7 +189,10 @@ test.skipIf(!databaseUrl)(
                         (
                             await request('PUT', '', {
                                 scope,
-                                operations: [{ key: 'locale', value: 'hi' }, { key, value }],
+                                operations: [
+                                    { key: 'locale', value: 'hi' },
+                                    { key, value },
+                                ],
                             })
                         ).status,
                     ).toBe(403);
@@ -304,7 +307,10 @@ test.skipIf(!databaseUrl)(
             admin = true;
             for (const key of adminOnlySettingKeys) {
                 const value = adminOnlyTestValues[key];
-                for (const operation of [{ key, value }, { key, reset: true as const }]) {
+                for (const operation of [
+                    { key, value },
+                    { key, reset: true as const },
+                ]) {
                     expect(
                         (
                             await request('PUT', '', {
