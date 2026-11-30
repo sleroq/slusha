@@ -40,7 +40,6 @@ in
         pkgs.postgresql
       ];
       environment = {
-        DATA_DIR = "/var/lib/slusha";
         BACKUP_DIR = "/var/lib/slusha/backups";
         NODE_ENV = "production";
       };

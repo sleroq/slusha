@@ -6,13 +6,14 @@ const responseSchema = z.object({
 });
 
 export function createSearch(token: string, url = 'https://radius.pi.dev/v1/search') {
-    return async (input: { query: string }) => {
+    return async (input: { query: string }, signal?: AbortSignal) => {
         let response: Response;
         try {
             response = await fetch(url, {
                 method: 'POST',
                 headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
                 body: JSON.stringify(input),
+                signal,
             });
         } catch {
             throw new Error('Radius search request failed');

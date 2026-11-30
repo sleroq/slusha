@@ -1,9 +1,10 @@
 import { createSignal, For, Show } from 'solid-js';
-import type {
-    ConfigChat,
-    ConfigField,
-    ConfigResponse,
-    Matcher,
+import {
+    isAdminOnlySetting,
+    type ConfigChat,
+    type ConfigField,
+    type ConfigResponse,
+    type Matcher,
 } from '../../../../shared/config-contract.ts';
 import {
     Button,
@@ -18,6 +19,67 @@ import {
 import { labelId, type SectionId, titleFor } from './sections.ts';
 
 type Validation = Record<string, string>;
+
+function visibleField(key: string, fields: ConfigField[], resetKeys: ReadonlySet<string>) {
+    const field = fields.find((item) => item.key === key);
+    if (field?.kind !== 'select' || !field.optionsByModel) return field;
+    const modelKey =
+        key === 'ai.characterNamesReasoningLevel' ? 'ai.characterNamesModel' : 'ai.model';
+    const model = fields.find((item) => item.key === modelKey);
+    const modelId = resetKeys.has(modelKey) ? model?.inheritedValue : model?.value;
+    if (typeof modelId !== 'string') return;
+    const options = field.optionsByModel[modelId];
+    if (!options?.length) return;
+    const chosen = resetKeys.has(key) ? field.inheritedValue : field.value;
+    const value = typeof chosen === 'string' && options.includes(chosen) ? chosen : 'default';
+    return { ...field, options, value };
+}
+
+export function AdminBadge() {
+    return (
+        <span class="admin-badge">
+            <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+            >
+                <path d="M12 22s7-3.5 7-10V5l-7-3-7 3v7c0 6.5 7 10 7 10Z" />
+                <path d="m9 12 2 2 4-4" />
+            </svg>
+            Admin only
+        </span>
+    );
+}
+
+const membershipIndicators = {
+    member: { label: 'Member', icon: 'm8 12 2.5 2.5L16 9' },
+    'not-member': { label: 'Not a member', icon: 'M8 12h8' },
+    unverified: { label: 'Unverified', icon: 'M10 9a2 2 0 1 1 3 1.7c-.6.4-1 1-1 1.8m0 3.5h.01' },
+} satisfies Record<ConfigChat['membership'], { label: string; icon: string }>;
+
+export function ChatMembership(props: { id: string; status: ConfigChat['membership'] }) {
+    return (
+        <span class="chat-membership" id={props.id}>
+            <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+            >
+                <circle cx="12" cy="12" r="9" />
+                <path d={membershipIndicators[props.status].icon} />
+            </svg>
+            {membershipIndicators[props.status].label}
+        </span>
+    );
+}
 
 export function PersonalView(props: {
     data: ConfigResponse | undefined;
@@ -35,12 +97,12 @@ export function PersonalView(props: {
     onGlobal: () => void;
     onPrompts: () => void;
 }) {
-    const inlinePersonalKeys = new Set([
+    const modelSettingKeys = [
+        'ai.reasoningLevel',
         'ai.characterNamesModel',
-        'locale',
-        'shellEnabled',
-        'hateMode',
-    ]);
+        'ai.characterNamesReasoningLevel',
+    ];
+    const otherSettingGroups = [['locale', 'hateMode'], ['shellEnabled']];
     const about = () =>
         props.fields.find(
             (field): field is Extract<ConfigField, { kind: 'text' }> =>
@@ -55,59 +117,19 @@ export function PersonalView(props: {
         props.data?.chats.filter((chat) => chat.type === type) ?? [];
     const error = () => props.validation['profile.about'];
     const errorId = 'field-profile-about-error';
-
-    return (
-        <>
-            <p class="section-heading">Personal settings</p>
-            <Show when={model()}>
-                <Surface>
-                    <Row class="editor-row">
-                        <div class="editor-label">
-                            <span id={labelId('ai.model')}>Model</span>
-                            <Show when={model()!.overridden && !props.resetKeys.has('ai.model')}>
-                                <Button
-                                    class="reset-button"
-                                    disabled={props.saving}
-                                    aria-label="Revert model to default"
-                                    onClick={() => props.onReset(model()!)}
-                                >
-                                    ↶
-                                </Button>
-                            </Show>
-                            <Show when={props.resetKeys.has('ai.model')}>
-                                <Button
-                                    class="reset-button reset-cancel"
-                                    disabled={props.saving}
-                                    onClick={() => props.onCancelReset('ai.model')}
-                                >
-                                    Keep override
-                                </Button>
-                            </Show>
-                        </div>
-                        <Show when={props.resetKeys.has('ai.model')}>
-                            <p class="reset-pending">This setting will be reset when you save.</p>
-                        </Show>
-                        <Selection
-                            value={model()!.value ?? ''}
-                            options={model()!.options}
-                            disabled={props.saving || !model()!.writable}
-                            labelledBy={labelId('ai.model')}
-                            onChange={(value) => {
-                                const field = model();
-                                if (field) props.onChange({ ...field, value });
-                            }}
-                        />
-                    </Row>
-                </Surface>
-            </Show>
-            <For each={props.fields.filter((field) => inlinePersonalKeys.has(field.key))}>
-                {(field) => (
-                    <Surface>
+    const hasInlineFields = (keys: readonly string[]) =>
+        keys.some((key) => visibleField(key, props.fields, props.resetKeys));
+    const inlineFields = (keys: readonly string[]) => (
+        <For each={keys}>
+            {(key) => {
+                const field = () => visibleField(key, props.fields, props.resetKeys);
+                return (
+                    <Show when={field()}>
                         <SettingField
-                            field={field}
+                            field={field()!}
                             saving={props.saving}
-                            error={props.validation[field.key]}
-                            reset={props.resetKeys.has(field.key)}
+                            error={props.validation[key]}
+                            reset={props.resetKeys.has(key)}
                             onChange={props.onChange}
                             onRaw={props.onRaw}
                             inputValue={props.inputValue}
@@ -116,51 +138,125 @@ export function PersonalView(props: {
                             isDirty={props.isDirty}
                             onOpen={() => {}}
                         />
-                    </Surface>
-                )}
-            </For>
-            <Show when={about()}>
-                <Surface>
-                    <Row>
-                        <Field
-                            label="What should Slusha know about you?"
-                            error={error()}
-                            errorId={errorId}
-                        >
-                            <textarea
-                                aria-label="What should Slusha know about you?"
-                                aria-describedby={error() ? errorId : undefined}
-                                aria-invalid={error() ? 'true' : undefined}
-                                maxlength={about()?.maxLength}
-                                value={about()?.value ?? ''}
-                                disabled={props.saving || !about()?.writable}
-                                onInput={(event) => {
-                                    const field = about();
-                                    if (field) {
-                                        props.onChange({
-                                            ...field,
-                                            value: event.currentTarget.value,
-                                        });
-                                    }
-                                }}
-                            />
-                        </Field>
-                        <Show when={about() && !about()!.writable}>
-                            <small class="hint">This setting is read-only.</small>
+                    </Show>
+                );
+            }}
+        </For>
+    );
+
+    return (
+        <>
+            <p class="section-heading">Personal settings</p>
+            <div class="personal-settings">
+                <Show when={model() || hasInlineFields(modelSettingKeys)}>
+                    <Surface>
+                        <Show when={model()}>
+                            <Row class="editor-row">
+                                <div class="editor-label">
+                                    <span id={labelId('ai.model')}>Model</span>
+                                    <AdminBadge />
+                                    <Show
+                                        when={model()!.overridden && !props.resetKeys.has('ai.model')}
+                                    >
+                                        <Button
+                                            class="reset-button"
+                                            disabled={props.saving}
+                                            aria-label="Revert model to default"
+                                            onClick={() => props.onReset(model()!)}
+                                        >
+                                            ↶
+                                        </Button>
+                                    </Show>
+                                    <Show when={props.resetKeys.has('ai.model')}>
+                                        <Button
+                                            class="reset-button reset-cancel"
+                                            disabled={props.saving}
+                                            onClick={() => props.onCancelReset('ai.model')}
+                                        >
+                                            Keep override
+                                        </Button>
+                                    </Show>
+                                </div>
+                                <Show when={props.resetKeys.has('ai.model')}>
+                                    <p class="reset-pending">
+                                        This setting will be reset when you save.
+                                    </p>
+                                </Show>
+                                <Selection
+                                    value={model()!.value ?? ''}
+                                    options={model()!.options}
+                                    optionLabels={model()!.optionLabels}
+                                    optionDescriptions={model()!.optionDescriptions}
+                                    disabled={props.saving || !model()!.writable}
+                                    labelledBy={labelId('ai.model')}
+                                    onChange={(value) => {
+                                        const field = model();
+                                        if (field) props.onChange({ ...field, value });
+                                    }}
+                                />
+                            </Row>
                         </Show>
-                    </Row>
-                </Surface>
-            </Show>
-            <Show when={props.fields.some((field) => field.key === 'ai.prompt')}>
-                <Surface>
-                    <RowButton label="Prompts" disabled={props.saving} onClick={props.onPrompts} />
-                </Surface>
-            </Show>
+                        {inlineFields(modelSettingKeys)}
+                    </Surface>
+                </Show>
+                <For each={otherSettingGroups}>
+                    {(keys) => (
+                        <Show when={hasInlineFields(keys)}>
+                            <Surface>{inlineFields(keys)}</Surface>
+                        </Show>
+                    )}
+                </For>
+                <Show when={about()}>
+                    <Surface>
+                        <Row>
+                            <Field
+                                label="What should Slusha know about you?"
+                                error={error()}
+                                errorId={errorId}
+                            >
+                                <textarea
+                                    aria-label="What should Slusha know about you?"
+                                    aria-describedby={error() ? errorId : undefined}
+                                    aria-invalid={error() ? 'true' : undefined}
+                                    maxlength={about()?.maxLength}
+                                    value={about()?.value ?? ''}
+                                    disabled={props.saving || !about()?.writable}
+                                    onInput={(event) => {
+                                        const field = about();
+                                        if (field) {
+                                            props.onChange({
+                                                ...field,
+                                                value: event.currentTarget.value,
+                                            });
+                                        }
+                                    }}
+                                />
+                            </Field>
+                            <Show when={about() && !about()!.writable}>
+                                <small class="hint">This setting is read-only.</small>
+                            </Show>
+                        </Row>
+                    </Surface>
+                </Show>
+                <Show when={props.fields.some((field) => field.key === 'ai.prompt')}>
+                    <Surface>
+                        <RowButton
+                            label="Prompts"
+                            disabled={props.saving}
+                            onClick={props.onPrompts}
+                        />
+                    </Surface>
+                </Show>
+            </div>
             <p class="section-heading">Chat settings</p>
             <Surface>
                 <RowButton
-                    label="Private Chats Options"
-                    detail={chats('private').length === 1 ? chats('private')[0].title : undefined}
+                    label={props.data?.isAdmin ? 'Private Chats Options' : 'Private chat settings'}
+                    detail={
+                        props.data?.isAdmin && chats('private').length === 1
+                            ? chats('private')[0].title
+                            : undefined
+                    }
                     disabled={props.saving || chats('private').length === 0}
                     onClick={() => props.onScope('private')}
                 />
@@ -172,6 +268,7 @@ export function PersonalView(props: {
                 <Show when={props.data?.scopes.includes('global')}>
                     <RowButton
                         label="Global Settings"
+                        detail={<AdminBadge />}
                         disabled={props.saving}
                         onClick={props.onGlobal}
                     />
@@ -277,7 +374,7 @@ export function SectionView(props: {
             <Surface>
                 <For each={props.section.keys}>
                     {(key) => {
-                        const field = () => props.fields.find((item) => item.key === key);
+                        const field = () => visibleField(key, props.fields, props.resetKeys);
                         return (
                             <Show when={field()}>
                                 <SettingField
@@ -320,6 +417,9 @@ export function EditorView(props: {
                 <Row class="editor-row">
                     <div class="editor-label">
                         <span id={labelId(props.field!.key)}>{titleFor(props.field!.key)}</span>
+                        <Show when={isAdminOnlySetting(props.field!.key)}>
+                            <AdminBadge />
+                        </Show>
                         <Show when={props.field!.overridden && !props.reset}>
                             <Button
                                 class="reset-button"
@@ -406,6 +506,9 @@ function SettingField(props: {
         >
             <div class="setting-label">
                 <span id={labelId(props.field.key)}>{titleFor(props.field.key)}</span>
+                <Show when={isAdminOnlySetting(props.field.key)}>
+                    <AdminBadge />
+                </Show>
                 <Show when={!props.reset && (props.field.overridden || props.isDirty(props.field))}>
                     <i role="img" aria-label={changeLabel()} title={changeLabel()} />
                 </Show>
@@ -624,6 +727,8 @@ function SelectField(props: FieldEditorProps) {
             <Selection
                 value={field()!.value ?? ''}
                 options={field()!.options}
+                optionLabels={field()!.optionLabels}
+                optionDescriptions={field()!.optionDescriptions}
                 optional={field()!.optional}
                 disabled={props.saving}
                 labelledBy={labelId(field()!.key)}

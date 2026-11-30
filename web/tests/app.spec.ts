@@ -34,7 +34,7 @@ const personal = {
         },
     ],
     scopes: ['personal', 'private', 'global'],
-    chats: [{ id: 7, title: 'Test chat', type: 'private' }],
+    chats: [{ id: 7, title: 'Test chat', type: 'private', membership: 'member' }],
     isAdmin: true,
 } satisfies ConfigResponse;
 
@@ -72,7 +72,7 @@ const scoped = {
         },
     ],
     scopes: ['personal', 'private'],
-    chats: [{ id: 7, title: 'Test chat', type: 'private' }],
+    chats: [{ id: 7, title: 'Test chat', type: 'private', membership: 'member' }],
     isAdmin: true,
 } satisfies ConfigResponse;
 
@@ -110,7 +110,7 @@ async function routeConfig(page: Page, response: ConfigResponse = personal) {
         requests.push(route.request().url());
         const url = new URL(route.request().url());
         if (url.searchParams.get('scope') === 'private') {
-            await route.fulfill({ json: scoped });
+            await route.fulfill({ json: { ...scoped, isAdmin: response.isAdmin } });
             return;
         }
         await route.fulfill({ json: response });
@@ -135,7 +135,116 @@ test('launch loads the backend default and primes its canonical cache', async ({
     expect(requests).toHaveLength(1);
 });
 
-test('personal model can be chosen and reset', async ({ page }) => {
+test('a regular user opens their private chat settings without a picker', async ({ page }) => {
+    await routeConfig(page, { ...personal, scopes: ['personal', 'private'], isAdmin: false });
+    await harness(page);
+    await page.getByRole('button', { name: 'Private chat settings' }).click();
+    await expect(page).toHaveURL(/scope=private&chatId=7$/);
+    await expect(page.getByRole('heading', { name: 'Test chat' })).toBeVisible();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('an admin can select a group they are not a member of', async ({ page }) => {
+    const response: ConfigResponse = {
+        ...personal,
+        scopes: [...personal.scopes, 'group'],
+        chats: [
+            ...personal.chats,
+            { id: -1, title: 'Current group', type: 'group', membership: 'member' },
+            { id: -2, title: 'Archived group', type: 'group', membership: 'not-member' },
+            { id: -3, title: 'Unverified group', type: 'group', membership: 'unverified' },
+        ],
+    };
+    await page.route('**/api/config**', async (route) => {
+        const scope = new URL(route.request().url()).searchParams.get('scope');
+        await route.fulfill({
+            json:
+                scope === 'group'
+                    ? {
+                          ...response,
+                          scope,
+                          chatId: -2,
+                          fields: [{ ...scoped.fields[1], writable: false }],
+                      }
+                    : response,
+        });
+    });
+
+    await harness(page);
+    await page.getByRole('button', { name: 'Group Chats Options' }).click();
+    const picker = page.getByRole('dialog');
+    await expect(picker.getByRole('button', { name: 'Current group' })).toHaveAccessibleDescription(
+        'Member',
+    );
+    await expect(
+        picker.getByRole('button', { name: 'Unverified group' }),
+    ).toHaveAccessibleDescription('Unverified');
+    const archived = picker.getByRole('button', { name: 'Archived group' });
+    await expect(archived).toHaveAccessibleDescription('Not a member');
+    await archived.click();
+    await expect(page.getByRole('heading', { name: 'Archived group' })).toBeVisible();
+    await page.getByRole('button', { name: 'Reply behavior' }).click();
+    await expect(page.getByRole('textbox', { name: 'Response delay' })).toBeDisabled();
+});
+
+test('model prices stay beside their names without overlapping the next row on a narrow screen', async ({
+    page,
+}) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    const longLabel = 'muse-spark-1.2-contributor 🖼 🎬 — Trains on request data';
+    await routeConfig(page, {
+        ...personal,
+        fields: [
+            ...personal.fields,
+            {
+                key: 'ai.model',
+                kind: 'select',
+                options: ['muse', 'deepseek'],
+                optionLabels: { muse: longLabel, deepseek: 'deepseek-v4.1-flash 🖼' },
+                optionDescriptions: { muse: '$0.1 / $0.2', deepseek: '$0.15 / $0.6' },
+                value: 'deepseek',
+                overridden: false,
+                writable: true,
+            },
+        ],
+    });
+    await harness(page);
+    await page.getByRole('button', { name: 'Model', exact: true }).click();
+    const sheet = page.getByRole('dialog');
+    const first = sheet.getByRole('button', { name: /muse-spark/ });
+    const label = await first.getByText(longLabel).boundingBox();
+    const price = await first.getByText('$0.1 / $0.2', { exact: true }).boundingBox();
+    const next = await sheet.getByRole('button', { name: /deepseek-v4/ }).boundingBox();
+    if (!label || !price || !next) throw new Error('Missing visible model rows');
+    expect(label.x + label.width).toBeLessThan(price.x);
+    expect(label.y + label.height).toBeLessThanOrEqual(next.y);
+    expect(price.y + price.height).toBeLessThanOrEqual(next.y);
+    expect(price.x + price.width).toBeLessThanOrEqual(320);
+});
+
+test('regular users do not see model, reasoning, or shell controls', async ({ page }) => {
+    await routeConfig(page, {
+        ...personal,
+        isAdmin: false,
+        scopes: ['personal', 'private'],
+    });
+    await harness(page);
+    await expect(
+        page.getByRole('textbox', { name: 'What should Slusha know about you?' }),
+    ).toBeVisible();
+    for (const name of [
+        'Model',
+        'Character name model',
+        'Reasoning level',
+        'Character name reasoning level',
+    ]) {
+        await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0);
+    }
+    await expect(page.getByText('Allow shell execution', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Admin only', { exact: true })).toHaveCount(0);
+});
+
+test('an admin can choose and reset their personal model', async ({ page }) => {
     const model = {
         key: 'ai.model',
         kind: 'select',
@@ -179,6 +288,9 @@ test('personal model can be chosen and reset', async ({ page }) => {
 
     await harness(page);
     const selection = page.getByRole('button', { name: 'Model' });
+    await expect(
+        page.locator('.editor-label').filter({ hasText: 'Model' }).getByText('Admin only'),
+    ).toBeVisible();
     await expect(selection).toContainText('fast');
     await selection.click();
     await page.getByRole('button', { name: 'accurate', exact: true }).click();

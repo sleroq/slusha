@@ -8,11 +8,22 @@ import { supportedLocales } from '../i18n';
 export type SettingsScope =
     { scope: 'global' } | { scope: 'chat'; chatId: number } | { scope: 'user'; userId: number };
 export type SettingsOptions = {
-    models: readonly string[];
+    models: readonly string[] | (() => readonly string[]);
     defaultModel: string;
     defaultShellEnabled?: boolean;
+    defaultWhitelistEnabled?: boolean;
+    defaultAllowedChatIds?: readonly string[];
 };
-export type ModelKey = 'ai.model' | 'ai.characterNamesModel';
+const reasoningLevelSchema = z.enum([
+    'default',
+    'off',
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+]);
 export const promptDefaults = {
     'ai.prompt': defaultPersonality,
     'ai.prePrompt': '',
@@ -44,6 +55,8 @@ export const optionalPromptKeys = new Set<PromptKey>([
     'ai.chatActionsToolDescription',
 ]);
 export type PromptKey = (typeof promptKeys)[number];
+export const globalOnlyConfigKeys = ['whitelistEnabled', 'allowedChatIds'] as const;
+const globalOnlyConfigKeySet = new Set<string>(globalOnlyConfigKeys);
 export const chatOnlyConfigKeys = [
     'javascriptEnabled',
     'randomReplyProbability',
@@ -55,17 +68,22 @@ export const chatOnlyConfigKeys = [
 const chatOnlyConfigKeySet = new Set<string>(chatOnlyConfigKeys);
 export const configKeys = [
     'ai.model',
+    'ai.reasoningLevel',
     'ai.characterNamesModel',
+    'ai.characterNamesReasoningLevel',
     ...promptKeys,
     'locale',
     'hateMode',
     'shellEnabled',
     ...chatOnlyConfigKeys,
+    ...globalOnlyConfigKeys,
 ] as const;
 export type ConfigKey = (typeof configKeys)[number];
 export type SettingValues = {
     'ai.model': string;
+    'ai.reasoningLevel': z.infer<typeof reasoningLevelSchema>;
     'ai.characterNamesModel': string;
+    'ai.characterNamesReasoningLevel': z.infer<typeof reasoningLevelSchema>;
     'ai.prompt': string;
     'ai.prePrompt': string;
     'ai.privateChatPromptAddition': string;
@@ -84,6 +102,8 @@ export type SettingValues = {
     tendToIgnoreProbability: number;
     names: string[];
     tendToReply: string[];
+    whitelistEnabled: boolean;
+    allowedChatIds: string[];
 };
 export type SettingOperation =
     | { [K in ConfigKey]: { key: K; value: SettingValues[K] } }[ConfigKey]
@@ -108,13 +128,20 @@ const names = [
 ];
 
 export function createSettings(db: Db, options: SettingsOptions) {
-    const models = [...options.models];
-    if (!models.includes(options.defaultModel)) throw new Error('Default model is not available');
+    function availableModels() {
+        return typeof options.models === 'function' ? [...options.models()] : [...options.models];
+    }
+    if (!availableModels().includes(options.defaultModel))
+        throw new Error('Default model is not available');
     const settingSchema = z.object({
-        'ai.model': z.string().refine((model) => models.includes(model), 'Invalid model'),
+        'ai.model': z
+            .string()
+            .refine((model) => availableModels().includes(model), 'Invalid model'),
+        'ai.reasoningLevel': reasoningLevelSchema,
         'ai.characterNamesModel': z
             .string()
-            .refine((model) => models.includes(model), 'Invalid model'),
+            .refine((model) => availableModels().includes(model), 'Invalid model'),
+        'ai.characterNamesReasoningLevel': reasoningLevelSchema,
         'ai.prompt': z.string().max(32000),
         'ai.prePrompt': z.string().max(32000),
         'ai.privateChatPromptAddition': z.string().max(32000),
@@ -133,10 +160,29 @@ export function createSettings(db: Db, options: SettingsOptions) {
         tendToIgnoreProbability: z.number().min(0).max(100),
         names: z.array(z.string().trim().min(1).max(256)).max(256),
         tendToReply: z.array(z.string().trim().min(1).max(256)).max(256),
+        whitelistEnabled: z.boolean(),
+        allowedChatIds: z
+            .array(
+                z
+                    .string()
+                    .trim()
+                    .regex(/^-?\d+$/, 'Expected integer chat ID')
+                    .refine((value) => {
+                        const parsed = Number(value);
+                        return Number.isSafeInteger(parsed) && parsed !== 0;
+                    }, 'Expected non-zero safe integer chat ID'),
+            )
+            .max(1000)
+            .transform((items) => [...new Set(items)]),
     });
+    const parsedDefaultAllowedChatIds = settingSchema.shape.allowedChatIds.parse(
+        options.defaultAllowedChatIds ?? [],
+    );
     const defaults: SettingValues = {
         'ai.model': options.defaultModel,
+        'ai.reasoningLevel': 'default',
         'ai.characterNamesModel': options.defaultModel,
+        'ai.characterNamesReasoningLevel': 'default',
         ...promptDefaults,
         locale: 'ru',
         hateMode: false,
@@ -147,6 +193,8 @@ export function createSettings(db: Db, options: SettingsOptions) {
         tendToIgnoreProbability: 90,
         names,
         tendToReply: ['лучшая девочка', 'лучший бот'],
+        whitelistEnabled: options.defaultWhitelistEnabled ?? parsedDefaultAllowedChatIds.length > 0,
+        allowedChatIds: parsedDefaultAllowedChatIds,
     };
 
     function identity(target: SettingsScope) {
@@ -163,9 +211,15 @@ export function createSettings(db: Db, options: SettingsOptions) {
             .where(
                 and(eq(schema.settings.scope, id.scope), eq(schema.settings.scopeId, id.scopeId)),
             );
-        return settingSchema
-            .partial()
-            .parse(Object.fromEntries(rows.map((row) => [row.key, row.value])));
+        const valid: [ConfigKey, unknown][] = [];
+        for (const row of rows) {
+            const keyResult = z.enum(configKeys).safeParse(row.key);
+            if (!keyResult.success) continue;
+            const valueResult = settingSchema.shape[keyResult.data].safeParse(row.value);
+            if (!valueResult.success) continue;
+            valid.push([keyResult.data, valueResult.data]);
+        }
+        return settingSchema.partial().parse(Object.fromEntries(valid));
     }
 
     async function readAll(target: SettingsScope) {
@@ -217,11 +271,21 @@ export function createSettings(db: Db, options: SettingsOptions) {
         return { ...values, model: values['ai.model'] };
     }
 
+    async function isChatAllowed(chatId: number): Promise<boolean> {
+        const global = await readAll({ scope: 'global' });
+        const enabled = global.get('whitelistEnabled').value;
+        const allowed = global.get('allowedChatIds').value;
+        if (!enabled && allowed.length === 0) return true;
+        return allowed.includes(String(chatId));
+    }
+
     async function setOption<K extends ConfigKey>(
         target: SettingsScope,
         key: K,
         value: SettingValues[K],
     ) {
+        if (target.scope !== 'global' && globalOnlyConfigKeySet.has(key))
+            throw new Error('Setting is only configurable in global scope');
         if (target.scope === 'user' && key === 'javascriptEnabled')
             throw new Error('JavaScript is a chat setting');
         const validated = settingSchema.shape[key].parse(value);
@@ -255,6 +319,9 @@ export function createSettings(db: Db, options: SettingsOptions) {
         const keyResult = z.enum(configKeys).safeParse(operation.key);
         if (!keyResult.success) return { ok: false, error: 'Unknown setting', status: 400 };
         const key = keyResult.data;
+        if (target.scope !== 'global' && globalOnlyConfigKeySet.has(key)) {
+            return { ok: false, error: 'Forbidden', status: 403 };
+        }
         if (target.scope === 'user' && chatOnlyConfigKeySet.has(key)) {
             return { ok: false, error: 'Forbidden', status: 403 };
         }
@@ -313,10 +380,13 @@ export function createSettings(db: Db, options: SettingsOptions) {
     }
 
     return {
-        models,
+        get models() {
+            return availableModels();
+        },
         resolve,
         read,
         readAll,
+        isChatAllowed,
         parseOperation,
         apply,
         setOption,

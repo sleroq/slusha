@@ -37,6 +37,20 @@ type ReplySettings = {
 
 export type ReplyReason = 'private' | 'direct' | 'mention' | 'trigger' | 'random';
 
+export function wantsDirectMessage(chatType: string, text: string) {
+    return (
+        (chatType === 'group' || chatType === 'supergroup') &&
+        (/\b(?:dm|direct[- ]message|private[- ]message|pm) me\b/i.test(text) ||
+            /\b(?:in|via|to|over) (?:(?:a|the|my) )?(?:dms?|pms?|direct messages?|private (?:chat|messages?))\b/i.test(
+                text,
+            ) ||
+            /\b(?:reply|send|tell|explain|remind|answer|message)\b[^.!?\n]*\b(?:privately\b|in private\s*(?=$|[.!?,]))/i.test(
+                text,
+            ) ||
+            /(?:^|\s)в (?:лс|личку|личные сообщения)(?![\p{L}\p{N}_])/iu.test(text))
+    );
+}
+
 export function replyReason(
     message: Message,
     bot: { id: number; username: string },
@@ -62,6 +76,11 @@ export function replyReason(
     const forwardedBot =
         message.forward_origin?.type === 'user' && message.forward_origin.sender_user.id === bot.id;
     if (mentioned && !forwardedBot) return 'mention';
+    if (
+        wantsDirectMessage(message.chat.type, text) &&
+        /^(?:please\s+)?(?:remind me\b|напомни(?:те)?\s+мне(?!\p{L}))/iu.test(text.trim())
+    )
+        return 'trigger';
     if (ignored && random() * 100 < settings.tendToIgnoreProbability) return undefined;
     if (
         settings.tendToReply.some((phrase) => lower.includes(phrase.toLowerCase())) &&

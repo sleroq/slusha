@@ -1,9 +1,8 @@
-import { copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 interface BackupOptions {
     databaseUrl: string;
-    dataDir: string;
     backupDir: string;
 }
 
@@ -17,7 +16,6 @@ export type BackupRetention =
 
 interface RestoreOptions {
     databaseUrl: string;
-    dataDir: string;
     backupSet: string;
     replace: boolean;
 }
@@ -91,45 +89,7 @@ async function entries(path: string) {
     }
 }
 
-async function snapshotSessions(source: string, target: string) {
-    await mkdir(target);
-    let hasSessions = false;
-    for (const entry of await entries(source)) {
-        if (!entry.name.endsWith('.sqlite')) continue;
-        if (!entry.isFile()) throw new Error(`Session is not a regular file: ${entry.name}`);
-        hasSessions = true;
-    }
-    if (!hasSessions) return;
-    const child = Bun.spawn(
-        [
-            process.execPath,
-            '--no-install',
-            join(import.meta.dir, 'snapshot-sqlite.ts'),
-            source,
-            target,
-        ],
-        { stdout: 'ignore', stderr: 'pipe' },
-    );
-    const stderr = await new Response(child.stderr).text();
-    if ((await child.exited) !== 0) {
-        throw new Error(stderr.trim() || 'SQLite session snapshot failed');
-    }
-}
-
-async function copyWorkspaces(source: string, target: string) {
-    await mkdir(target);
-    for (const entry of await entries(source)) {
-        if (!entry.name.endsWith('.json')) continue;
-        if (!entry.isFile()) throw new Error(`Workspace is not a regular file: ${entry.name}`);
-        await copyFile(join(source, entry.name), join(target, entry.name));
-    }
-}
-
-export async function createBackup({
-    databaseUrl,
-    dataDir,
-    backupDir,
-}: BackupOptions): Promise<string> {
+export async function createBackup({ databaseUrl, backupDir }: BackupOptions): Promise<string> {
     await mkdir(backupDir, { recursive: true });
     const temporary = await mkdtemp(join(resolve(backupDir), '.backup-'));
     const completed = join(
@@ -137,8 +97,6 @@ export async function createBackup({
         `backup-${new Date().toISOString().replaceAll(':', '-')}-${crypto.randomUUID()}`,
     );
     try {
-        await snapshotSessions(join(dataDir, 'sessions'), join(temporary, 'sessions'));
-        await copyWorkspaces(join(dataDir, 'workspaces'), join(temporary, 'workspaces'));
         await runPostgres(
             'pg_dump',
             ['--no-password', '--format=custom', '--file', join(temporary, 'postgres.dump')],
@@ -226,57 +184,29 @@ export function scheduleBackups(
 
 export async function restoreBackup({
     databaseUrl,
-    dataDir,
     backupSet,
     replace,
 }: RestoreOptions): Promise<void> {
     if (!replace)
         throw new Error('Restore requires explicit replacement consent and a stopped application');
-    for (const name of ['sessions', 'workspaces', 'postgres.dump']) {
-        const info = await lstat(join(backupSet, name));
-        if (name === 'postgres.dump' && !info.isFile())
-            throw new Error(`Invalid backup set: ${name}`);
-        if (name !== 'postgres.dump' && !info.isDirectory())
-            throw new Error(`Invalid backup set: ${name}`);
-    }
+    const dumpPath = join(backupSet, 'postgres.dump');
+    const info = await lstat(dumpPath);
+    if (!info.isFile()) throw new Error('Invalid backup set: postgres.dump');
 
-    // Stage files before changing either destination; do not restore SQLite WAL sidecars.
-    await mkdir(dataDir, { recursive: true });
-    const staged = await mkdtemp(join(resolve(dataDir), '.restore-'));
-    try {
-        await mkdir(join(staged, 'sessions'));
-        for (const entry of await entries(join(backupSet, 'sessions'))) {
-            if (!entry.isFile() || !entry.name.endsWith('.sqlite'))
-                throw new Error(`Invalid session backup: ${entry.name}`);
-            await copyFile(
-                join(backupSet, 'sessions', entry.name),
-                join(staged, 'sessions', entry.name),
-            );
-        }
-        await copyWorkspaces(join(backupSet, 'workspaces'), join(staged, 'workspaces'));
-
-        await runPostgres(
-            'pg_restore',
-            [
-                '--no-password',
-                '--clean',
-                '--if-exists',
-                '--no-owner',
-                '--no-privileges',
-                '--exit-on-error',
-                '--single-transaction',
-                '--dbname',
-                '',
-                join(backupSet, 'postgres.dump'),
-            ],
-            databaseUrl,
-        );
-
-        for (const name of ['sessions', 'workspaces']) {
-            await rm(join(dataDir, name), { recursive: true, force: true });
-            await rename(join(staged, name), join(dataDir, name));
-        }
-    } finally {
-        await rm(staged, { recursive: true, force: true });
-    }
+    await runPostgres(
+        'pg_restore',
+        [
+            '--no-password',
+            '--clean',
+            '--if-exists',
+            '--no-owner',
+            '--no-privileges',
+            '--exit-on-error',
+            '--single-transaction',
+            '--dbname',
+            '',
+            dumpPath,
+        ],
+        databaseUrl,
+    );
 }

@@ -40,6 +40,7 @@ character-user-selected = { $user } selected { $name }.
 character-change-failed = Could not change the character.
 language-usage = Use /language ru, en, uk, pt, hi, or id.
 language-set = Language: { $locale }
+shell-admin-only = Only Slusha admins can change shell settings.
 shell-usage = Use /shell on or /shell off.
 shell-set = Shell { $mode }.
 hatemode-on = Hatemode on.
@@ -52,6 +53,12 @@ image-history-unsupported = This conversation contains images the selected model
 image-session-unsupported = This session contains images the selected model cannot process. Choose an image-capable model or use /forget.
 image-unavailable = This image is no longer available or exceeds the 20 MB limit.
 reply-failed = Could not generate a reply. Please try again.
+reply-training-denied = OpenCode Go blocked this model because it trains on request data. Choose a model not marked as training in settings.
+trace-usage = Reply to one of my messages with /trace.
+trace-missing = No trace was recorded for that reply.
+trace-unavailable = The Langfuse link is unavailable right now.
+trace-pending = Waiting for Langfuse to receive the trace…
+trace-timeout = The trace hasn’t appeared in Langfuse yet. Try /trace again later.
 help = Commands:
     /start — greet and open settings (in private chat)
     /help — show this help
@@ -63,6 +70,6 @@ help = Commands:
     Admin commands:
     /language <ru|en|uk|pt|hi|id> — set chat language
     /hatemode — toggle hatemode
-    /shell <on|off> — toggle shell tool
+    /shell <on|off> — toggle shell tool (Slusha admins only)
     /forget — start a fresh conversation context
     /lobotomy confirm — reset context and wipe workspace files

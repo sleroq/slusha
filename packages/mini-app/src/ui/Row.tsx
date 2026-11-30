@@ -7,7 +7,7 @@ export function Row(props: ParentProps<{ class?: string }>) {
 
 export function RowButton(props: {
     label: string;
-    detail?: string;
+    detail?: ParentProps['children'];
     disabled?: boolean;
     onClick: () => void;
 }) {

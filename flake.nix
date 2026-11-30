@@ -75,8 +75,8 @@
             inherit pkgs bun source;
             cacheHash =
               {
-                aarch64-linux = "sha256-oqAUqZoRbNzXqlZ6fkD1jXVV3+Uv+ZdljfLEFNTSGZY=";
-                x86_64-linux = "sha256-k6ye+YWHOPHfcpsNhWNbjQt6LzVwR316k/wwuo2rdXA=";
+                aarch64-linux = "sha256-rFegf1apfiFxG7Qs7HhWJblQAlx3O451rZxtLlbkmEY=";
+                x86_64-linux = "sha256-FlAS/sD2MTtkjLq8N2K+Bu4bsfh5GaXj+rJF0/D0YfU=";
               }
               .${system};
           };
@@ -90,6 +90,7 @@
             packages = with pkgs; [
               bun
               direnv
+              ffmpeg
               git
               nix-direnv
               bore-cli

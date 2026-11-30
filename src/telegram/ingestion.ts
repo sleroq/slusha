@@ -4,12 +4,15 @@ import type { Update } from 'grammy/types';
 import type { Db } from '../db/client';
 import { updates } from '../db/schema';
 import { callbackChatId } from './character';
-import { imageFile } from './messages';
+import { previewSources } from './messages';
 
 // Telegram may randomize the next update ID after a week without updates.
 const offsetIdleMs = 6 * 24 * 60 * 60 * 1000;
 const defaultDoneRetentionMs = 24 * 60 * 60 * 1000;
 const defaultPruneIntervalMs = 60 * 60 * 1000;
+const defaultMaxAttempts = 8;
+const defaultInitialRetryDelayMs = 250;
+const maxConsecutivePollErrors = 5;
 
 export interface IngestionApi {
     getUpdates(
@@ -35,12 +38,16 @@ interface IngestionOptions {
     onError?(this: void, error: Error): void;
     doneRetentionMs?: number;
     pruneIntervalMs?: number;
+    maxAttempts?: number;
+    initialRetryDelayMs?: number;
 }
 
 function lane(update: Update): string {
     const target = callbackChatId(update.callback_query?.data);
     if (target !== undefined) return `chat:${target}`;
     if (update.inline_query) return `inline:${update.inline_query.from.id}`;
+    if (update.message?.ephemeral_message_id !== undefined)
+        return `ephemeral:${update.message.chat.id}`;
     const chat =
         update.message?.chat ??
         update.edited_message?.chat ??
@@ -52,9 +59,15 @@ function lane(update: Update): string {
 
 function privateMessage(update: Update | undefined) {
     const message = update?.message;
-    if (!message || message.chat.type !== 'private' || message.from?.is_bot) return false;
+    if (
+        !message ||
+        message.chat.type !== 'private' ||
+        message.from?.is_bot ||
+        message.ephemeral_message_id !== undefined
+    )
+        return false;
     const text = message.text ?? message.caption ?? '';
-    return (text.length > 0 || imageFile(message) !== undefined) && !text.startsWith('/');
+    return (text.length > 0 || previewSources(message).length > 0) && !text.startsWith('/');
 }
 
 function retryDelay(error: Error, delay: number) {
@@ -88,6 +101,8 @@ export function createIngestion({
     onError,
     doneRetentionMs = defaultDoneRetentionMs,
     pruneIntervalMs = defaultPruneIntervalMs,
+    maxAttempts = defaultMaxAttempts,
+    initialRetryDelayMs = defaultInitialRetryDelayMs,
 }: IngestionOptions) {
     const queues = new Map<string, Update[]>();
     const workers = new Set<Promise<void>>();
@@ -96,6 +111,7 @@ export function createIngestion({
     let polling: Promise<void> | undefined;
     let pruneTimer: ReturnType<typeof setInterval> | undefined;
     let pruning: Promise<void> | undefined;
+    let consecutivePollErrors = 0;
 
     function pruneDone() {
         if (pruning) return pruning;
@@ -127,12 +143,16 @@ export function createIngestion({
             existing.push(update);
             return;
         }
+
         const queue = [update];
         queues.set(key, queue);
+
         const worker = Promise.resolve().then(async () => {
             while (queue.length && !signal.aborted) {
                 const current = queue[0];
-                let delay = 250;
+                let delay = initialRetryDelayMs;
+                let attempts = 0;
+
                 while (!signal.aborted) {
                     try {
                         await processUpdate(current, {
@@ -147,6 +167,26 @@ export function createIngestion({
                     } catch (error) {
                         const cause = error instanceof Error ? error : new Error(String(error));
                         onError?.(cause);
+                        const rateLimited =
+                            cause instanceof GrammyError && cause.error_code === 429;
+                        if (!rateLimited) attempts++;
+
+                        if (attempts >= maxAttempts) {
+                            onError?.(
+                                new Error(
+                                    `Dead-lettered update ${current.update_id} after ${attempts} attempts: ${cause.message}`,
+                                    { cause },
+                                ),
+                            );
+                            await db
+                                .update(updates)
+                                .set({ status: 'failed' })
+                                .where(eq(updates.id, current.update_id))
+                                .catch(() => {});
+                            queue.shift();
+                            break;
+                        }
+
                         await wait(retryDelay(cause, delay), signal);
                         delay = Math.min(delay * 2, 30_000);
                     }
@@ -154,6 +194,7 @@ export function createIngestion({
             }
             queues.delete(key);
         });
+
         workers.add(worker);
         void worker.finally(() => workers.delete(worker));
     }
@@ -185,6 +226,7 @@ export function createIngestion({
                     },
                     signal,
                 );
+                consecutivePollErrors = 0;
                 if (!received.length) continue;
 
                 const inserted = await db
@@ -210,6 +252,7 @@ export function createIngestion({
                 delay = 250;
             } catch (error) {
                 if (signal.aborted) break;
+                consecutivePollErrors++;
                 const cause = error instanceof Error ? error : new Error(String(error));
                 onError?.(cause);
                 await wait(retryDelay(cause, delay), signal);
@@ -267,5 +310,13 @@ export function createIngestion({
         }
     }
 
-    return { start, stop };
+    function isHealthy(): boolean {
+        return Boolean(
+            controller &&
+            !controller.signal.aborted &&
+            consecutivePollErrors < maxConsecutivePollErrors,
+        );
+    }
+
+    return { start, stop, isHealthy };
 }

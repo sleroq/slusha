@@ -3,12 +3,14 @@ import type { AgentSessions } from '../agent';
 import type { Db } from '../db/client';
 import { chats, conversations, events } from '../db/schema';
 import type { Budgets } from './budget';
+import { eventRequestId } from './events';
 
 type PendingRun = {
     chatId: number;
     topicId: number;
     eventId: number;
-    updateId: number;
+    updateId: number | null;
+    requestId: string;
     userId: number;
     canResume: boolean;
 };
@@ -22,6 +24,7 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
             pendingRotation: conversations.pendingRotation,
             eventId: conversations.pendingRunEventId,
             updateId: events.updateId,
+            reminderId: events.reminderId,
             userId: events.userId,
             occurredAt: events.occurredAt,
             chatType: chats.type,
@@ -40,7 +43,7 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
     for (const row of rows) {
         if (
             row.eventId === null ||
-            row.updateId === null ||
+            (row.updateId === null && row.reminderId === null) ||
             row.userId === null ||
             row.occurredAt === null ||
             row.chatType === null
@@ -67,6 +70,7 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
             topicId: row.topicId,
             eventId: row.eventId,
             updateId: row.updateId,
+            requestId: eventRequestId(row),
             userId: row.userId,
             canResume:
                 !row.pendingReset &&
@@ -85,7 +89,7 @@ export function startRecovery(sessions: AgentSessions, budgets: Budgets, runs: P
         const key = { chatId: run.chatId, topicId: run.topicId };
         const task = (async () => {
             try {
-                const result = await sessions.recover(key, String(run.updateId));
+                const result = await sessions.recover(key, run.requestId);
                 if (result)
                     await budgets.record(key, run.userId, run.eventId, result.cumulativeUsage);
                 else await budgets.abandon(key);
@@ -115,6 +119,6 @@ export async function recoverRuns(sessions: AgentSessions, budgets: Budgets, run
 
 export function resumeRequest(runs: PendingRun[], key: { chatId: number; topicId: number }) {
     const run = runs.find((item) => item.chatId === key.chatId && item.topicId === key.topicId);
-    if (run?.canResume) return String(run.updateId);
+    if (run?.canResume) return run.requestId;
     return undefined;
 }

@@ -446,3 +446,70 @@ test.skipIf(!databaseUrl)(
         }
     },
 );
+
+test.skipIf(!databaseUrl)(
+    'dead-letters poison-pill updates after maxAttempts without wedging the chat lane',
+    async () => {
+        if (!databaseUrl) throw new Error('TELEGRAM_TEST_DATABASE_URL is required');
+        const sql = postgres(databaseUrl, { max: 1 });
+        const schema = `telegram_poison_${crypto.randomUUID().replaceAll('-', '')}`;
+        await sql.unsafe(`CREATE SCHEMA ${schema}`);
+        const url = new URL(databaseUrl);
+        url.searchParams.set('options', `-c search_path=${schema}`);
+        const { db, close } = createDb(url.toString());
+        const processed: number[] = [];
+        let ingestion: ReturnType<typeof createIngestion> | undefined;
+        try {
+            await sql.unsafe(
+                `CREATE TABLE ${schema}.updates (id bigint PRIMARY KEY, payload jsonb NOT NULL, received_at timestamptz DEFAULT now(), status text DEFAULT 'pending')`,
+            );
+            let sentBatch = false;
+            ingestion = createIngestion({
+                db,
+                maxAttempts: 3,
+                initialRetryDelayMs: 5,
+                onError() {},
+                api: {
+                    async getUpdates(_options, signal) {
+                        if (!sentBatch) {
+                            sentBatch = true;
+                            return [message(1, 10), message(2, 10)];
+                        }
+                        await new Promise<void>((resolve) =>
+                            signal?.addEventListener('abort', () => resolve(), { once: true }),
+                        );
+                        return [];
+                    },
+                },
+                async processUpdate(update) {
+                    processed.push(update.update_id);
+                    if (update.update_id === 1) throw new Error('poison payload');
+                },
+            });
+
+            expect(ingestion.isHealthy()).toBe(false);
+            await ingestion.start();
+            expect(ingestion.isHealthy()).toBe(true);
+            await until(() => processed.includes(2));
+            await until(async () => {
+                const rows = await sql.unsafe(
+                    `SELECT id, status FROM ${schema}.updates ORDER BY id`,
+                );
+                return rows[1]?.status === 'done';
+            });
+            const rows = await sql.unsafe(`SELECT id, status FROM ${schema}.updates ORDER BY id`);
+            expect(rows.map((row) => [Number(row.id), row.status])).toEqual([
+                [1, 'failed'],
+                [2, 'done'],
+            ]);
+            expect(processed.filter((id) => id === 1)).toHaveLength(3);
+            await ingestion.stop();
+            expect(ingestion.isHealthy()).toBe(false);
+        } finally {
+            await ingestion?.stop();
+            await close();
+            await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+            await sql.end();
+        }
+    },
+);

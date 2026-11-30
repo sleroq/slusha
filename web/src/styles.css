@@ -14,7 +14,27 @@
     justify-content: center;
 }
 .app-header h1 {
+    display: grid;
+    justify-items: center;
+    gap: 0.125rem;
     font-size: 1.05rem;
+}
+.admin-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border: 1px solid var(--app-separator-color);
+    border-radius: 999px;
+    padding: 0.125rem 0.375rem;
+    color: var(--tg-theme-text-color, #111827);
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+.admin-badge svg {
+    width: 0.875rem;
+    height: 0.875rem;
 }
 .back-button {
     position: absolute;
@@ -26,6 +46,10 @@
     color: var(--tg-theme-section-header-text-color, var(--tg-theme-accent-text-color, #3390ec));
     font-size: 0.8rem;
     text-transform: uppercase;
+}
+.personal-settings {
+    display: grid;
+    gap: 1rem;
 }
 .setting-row {
     padding: 1rem;
@@ -190,7 +214,7 @@
 .editor-label {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 0.5rem;
     font-size: 1.05rem;
     font-weight: 600;
 }
@@ -223,11 +247,32 @@
     padding: 0.5rem 1rem 1rem;
 }
 .chat-picker button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
     border: 0;
     border-top: 1px solid var(--app-separator-color);
     background: none;
     padding: 1rem 0;
     text-align: left;
+}
+.chat-picker-name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.chat-membership {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 0.25rem;
+    color: var(--tg-theme-hint-color, #707579);
+    font-size: 0.75rem;
+    white-space: nowrap;
+}
+.chat-membership svg {
+    width: 1rem;
+    height: 1rem;
 }
 .range-field output {
     display: block;

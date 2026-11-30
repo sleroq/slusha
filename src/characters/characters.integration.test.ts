@@ -116,7 +116,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
-    'selection generates names with scoped model and charges usage even on failure',
+    'selection uses its own model and reasoning and charges usage even on failure',
     async () => {
         if (!databaseUrl) throw new Error('CHARACTERS_TEST_DATABASE_URL is required');
         const { createModels, fauxAssistantMessage, fauxProvider } =
@@ -140,12 +140,18 @@ test.skipIf(!databaseUrl)(
             );
             const faux = fauxProvider({
                 provider: 'opencode-go',
-                models: [{ id: 'a' }, { id: 'b' }],
+                models: [{ id: 'a' }, { id: 'b', reasoning: true }],
             });
             const models = createModels();
             models.setProvider(faux.provider);
+            const nameModel = models.getModel('opencode-go', 'b');
+            if (!nameModel) throw new Error('Missing test model');
+            nameModel.thinkingLevelMap = { low: 'low', high: 'high' };
             const settings = createSettings(db, { models: ['a', 'b'], defaultModel: 'a' });
-            await settings.setOption({ scope: 'user', userId: 42 }, 'ai.characterNamesModel', 'b');
+            const target = { scope: 'user', userId: 42 } as const;
+            await settings.setOption(target, 'ai.characterNamesModel', 'b');
+            await settings.setOption(target, 'ai.reasoningLevel', 'low');
+            await settings.setOption(target, 'ai.characterNamesReasoningLevel', 'high');
             const budgets = createBudgets(db, { user: 1000 });
             const characters = createCharacters({
                 db,
@@ -157,21 +163,33 @@ test.skipIf(!databaseUrl)(
                 '```json\n{"names":["Алиса","Alice","алиса","  "]}\n```',
             );
             response.usage = { ...response.usage, input: 2, output: 3, cacheRead: 1 };
-            let chosen = '';
+            let reasoning: string | undefined;
             faux.setResponses([
-                (_context, _options, _state, model) => {
-                    chosen = model.id;
+                (_context, options, _state, model) => {
+                    expect(model.id).toBe('b');
+                    reasoning = options?.reasoning;
                     return response;
                 },
             ]);
             const selected = await characters.select(-1, 12, 42);
-            expect(chosen).toBe('b');
+            expect(reasoning).toBe('high');
             expect(selected.names).toEqual(['Алиса', 'Alice']);
 
             const invalid = fauxAssistantMessage('not json');
             invalid.usage = { ...invalid.usage, input: 2, output: 3, cacheRead: 1 };
-            faux.setResponses([invalid]);
-            expect(characters.select(-1, 13, 42)).rejects.toThrow();
+            await settings.setOption(target, 'ai.characterNamesReasoningLevel', 'max');
+            faux.setResponses([
+                (_context, options) => {
+                    reasoning = options?.reasoning;
+                    return invalid;
+                },
+            ]);
+            const rejected = await characters.select(-1, 13, 42).then(
+                () => false,
+                () => true,
+            );
+            expect(rejected).toBe(true);
+            expect(reasoning).toBeUndefined();
             expect(await characters.get(-1)).toEqual(selected);
 
             const failed = fauxAssistantMessage('', { stopReason: 'error' });

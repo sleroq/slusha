@@ -2,7 +2,11 @@ import { parse, validate } from '@tma.js/init-data-node/web';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod/mini';
 import {
+    isAdminOnlySetting,
+    modelKeys,
     updateConfigSchema,
+    type ModelKey,
+    type ReasoningKey,
     type ConfigChat,
     type ConfigField,
     type ConfigScope,
@@ -24,6 +28,8 @@ import {
 export type TelegramApi = {
     getChatMember(chatId: number, userId: number): Promise<{ status: string; is_member?: boolean }>;
 };
+type SelectField = Extract<ConfigField, { kind: 'select' }>;
+
 export type ConfigHandlerOptions = {
     db: Db;
     botToken: string;
@@ -31,6 +37,9 @@ export type ConfigHandlerOptions = {
     settings: Settings;
     api: TelegramApi;
     memberCacheTtlMs?: number;
+    refreshModels?: () => Promise<void>;
+    modelDisplay?: () => Pick<SelectField, 'optionLabels' | 'optionDescriptions'>;
+    reasoningLevels?: (modelId: string) => readonly string[];
 };
 
 type ChatMember = Awaited<ReturnType<TelegramApi['getChatMember']>>;
@@ -75,6 +84,9 @@ export function createConfigHandler({
     settings,
     api,
     memberCacheTtlMs = defaultMemberCacheTtlMs,
+    refreshModels,
+    modelDisplay,
+    reasoningLevels,
 }: ConfigHandlerOptions) {
     const memberCache = new Map<string, { member: ChatMember | null; expiresAt: number }>();
 
@@ -118,6 +130,7 @@ export function createConfigHandler({
         }
         if (request.method !== 'GET' && request.method !== 'PUT')
             return error('Method not allowed', 405);
+        await refreshModels?.();
 
         let scope: ConfigScope = 'personal';
         let chatId: number | undefined;
@@ -150,23 +163,26 @@ export function createConfigHandler({
         const isAdmin = adminIds.includes(userId);
         const scopes: ConfigScope[] = ['personal', 'private', 'group'];
         if (isAdmin) scopes.push('global');
-        const rows = await db
-            .select({ id: chats.id, type: chats.type, info: chats.info })
-            .from(chatMembers)
-            .innerJoin(chats, eq(chatMembers.chatId, chats.id))
-            .where(eq(chatMembers.userId, userId));
+        const chatColumns = { id: chats.id, type: chats.type, info: chats.info };
+        const rows = isAdmin
+            ? await db.select(chatColumns).from(chats)
+            : await db
+                  .select(chatColumns)
+                  .from(chatMembers)
+                  .innerJoin(chats, eq(chatMembers.chatId, chats.id))
+                  .where(eq(chatMembers.userId, userId));
         const available: ConfigChat[] = [];
         const members = new Map<number, ChatMember>();
         const groupRows = rows.filter((row) => row.type === 'group' || row.type === 'supergroup');
 
         for (const row of rows) {
-            if (row.type === 'private' && row.id === userId) {
-                available.push({
-                    id: row.id,
-                    title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
-                    type: 'private',
-                });
-            }
+            if (row.type !== 'private' || (!isAdmin && row.id !== userId)) continue;
+            available.push({
+                id: row.id,
+                title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
+                type: 'private',
+                membership: row.id === userId ? 'member' : 'not-member',
+            });
         }
         for (let i = 0; i < groupRows.length; i += memberLookupBatchSize) {
             const batch = groupRows.slice(i, i + memberLookupBatchSize);
@@ -179,17 +195,25 @@ export function createConfigHandler({
                 }),
             );
             for (const { row, member } of results) {
-                if (!member || !isMember(member)) continue;
-                members.set(row.id, member);
+                let membership: ConfigChat['membership'] = 'unverified';
+                if (member) membership = isMember(member) ? 'member' : 'not-member';
+                if (member && membership === 'member') members.set(row.id, member);
+                else if (!isAdmin) continue;
                 available.push({
                     id: row.id,
                     title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
                     type: 'group',
+                    membership,
                 });
             }
         }
-        if (!available.some((chat) => chat.type === 'private')) {
-            available.push({ id: userId, title: 'Private chat', type: 'private' });
+        if (!available.some((chat) => chat.type === 'private' && chat.id === userId)) {
+            available.push({
+                id: userId,
+                title: 'Private chat',
+                type: 'private',
+                membership: 'member',
+            });
         }
 
         let target: SettingsScope;
@@ -200,8 +224,15 @@ export function createConfigHandler({
         } else if (scope === 'personal') {
             target = { scope: 'user', userId };
         } else if (scope === 'private') {
-            if (chatId !== undefined && chatId !== userId) return error('Forbidden', 403);
-            chatId = userId;
+            chatId ??= userId;
+            writable = chatId === userId;
+            if (
+                !writable &&
+                (!isAdmin ||
+                    !available.some((chat) => chat.type === 'private' && chat.id === chatId))
+            ) {
+                return error('Forbidden', 403);
+            }
             target = { scope: 'chat', chatId };
         } else {
             if (chatId === undefined) chatId = available.find((chat) => chat.type === 'group')?.id;
@@ -216,9 +247,10 @@ export function createConfigHandler({
                     isAdmin,
                 });
             }
+            if (!available.some((chat) => chat.type === 'group' && chat.id === chatId))
+                return error('Forbidden', 403);
             const member = members.get(chatId);
-            if (!member) return error('Forbidden', 403);
-            writable = member.status === 'creator' || member.status === 'administrator';
+            writable = member?.status === 'creator' || member?.status === 'administrator';
             target = { scope: 'chat', chatId };
         }
 
@@ -226,6 +258,7 @@ export function createConfigHandler({
             if (!writable) return error('Forbidden', 403);
             const validated: SettingOperation[] = [];
             for (const operation of operations) {
+                if (!isAdmin && isAdminOnlySetting(operation.key)) return error('Forbidden', 403);
                 const parsed = settings.parseOperation(target, operation);
                 if (!parsed.ok) return error(parsed.error, parsed.status);
                 validated.push(parsed.operation);
@@ -246,21 +279,62 @@ export function createConfigHandler({
             if (optionalPromptKeys.has(key)) field.optional = true;
             return field;
         });
+        function modelSettings(): SelectField[] {
+            const models = settings.models;
+            const display = modelDisplay?.();
+            const optionsByModel = Object.fromEntries(
+                models.map((id) => {
+                    const levels = reasoningLevels?.(id) ?? [];
+                    return [id, levels.length > 0 ? ['default', ...levels] : []];
+                }),
+            );
+
+            function reasoningField(key: ReasoningKey, model: ModelKey): SelectField {
+                return {
+                    key,
+                    kind: 'select',
+                    options: optionsByModel[current.get(model).value] ?? [],
+                    optionsByModel,
+                    optionLabels: {
+                        default: 'Model default',
+                        off: 'Off',
+                        minimal: 'Minimal',
+                        low: 'Low',
+                        medium: 'Medium',
+                        high: 'High',
+                        xhigh: 'Extra high',
+                        max: 'Maximum',
+                    },
+                    ...current.get(key),
+                    writable,
+                };
+            }
+
+            return [
+                ...modelKeys.map((key): SelectField => ({
+                    key,
+                    kind: 'select',
+                    options: models,
+                    ...display,
+                    ...current.get(key),
+                    writable,
+                })),
+                reasoningField('ai.reasoningLevel', 'ai.model'),
+                reasoningField('ai.characterNamesReasoningLevel', 'ai.characterNamesModel'),
+            ];
+        }
         const fields: ConfigField[] = [
-            {
-                key: 'ai.model',
-                kind: 'select',
-                options: settings.models,
-                ...current.get('ai.model'),
-                writable,
-            },
-            {
-                key: 'ai.characterNamesModel',
-                kind: 'select',
-                options: settings.models,
-                ...current.get('ai.characterNamesModel'),
-                writable,
-            },
+            ...(isAdmin
+                ? [
+                      ...modelSettings(),
+                      {
+                          key: 'shellEnabled',
+                          kind: 'boolean' as const,
+                          ...current.get('shellEnabled'),
+                          writable,
+                      },
+                  ]
+                : []),
             ...prompts,
             {
                 key: 'locale',
@@ -273,12 +347,6 @@ export function createConfigHandler({
                 key: 'hateMode',
                 kind: 'boolean',
                 ...current.get('hateMode'),
-                writable,
-            },
-            {
-                key: 'shellEnabled',
-                kind: 'boolean',
-                ...current.get('shellEnabled'),
                 writable,
             },
             ...(scope === 'personal'
@@ -333,6 +401,22 @@ export function createConfigHandler({
                           writable,
                       },
                   ] satisfies ConfigField[])),
+            ...(scope === 'global'
+                ? ([
+                      {
+                          key: 'whitelistEnabled',
+                          kind: 'boolean',
+                          ...current.get('whitelistEnabled'),
+                          writable,
+                      },
+                      {
+                          key: 'allowedChatIds',
+                          kind: 'string-list',
+                          ...current.get('allowedChatIds'),
+                          writable,
+                      },
+                  ] satisfies ConfigField[])
+                : []),
         ];
 
         const response: ConfigResponse = {

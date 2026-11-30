@@ -1,5 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { GrammyError, type Api } from 'grammy';
+import type { Message, MessageEntity } from 'grammy/types';
+import { renderMarkdown, splitMessage } from 'telegram-md-entities';
 import type { Db } from '../db/client';
 import { chats } from '../db/schema';
 
@@ -74,28 +76,47 @@ export function createTelegramDelivery(db: Db, api: Api) {
         }
     }
 
-    async function sendAll(
+    async function sendChunks(
         chatId: number,
-        text: string,
+        chunks: { text: string; entities?: MessageEntity[] }[],
         options?: Parameters<Api['sendMessage']>[2],
+        onSent?: (message: Message.TextMessage) => Promise<void>,
     ) {
-        const chunks = splitText(text);
         const sent: Awaited<ReturnType<Api['sendMessage']>>[] = [];
         for (const [index, chunk] of chunks.entries()) {
-            let chunkOptions = options;
-            if (options && chunks.length > 1) {
-                chunkOptions = { ...options };
-                if (index > 0) delete chunkOptions.reply_parameters;
-                if (index < chunks.length - 1) delete chunkOptions.reply_markup;
-            }
-            sent.push(await sendOne(chatId, chunk, chunkOptions));
+            const chunkOptions = { ...options };
+            if (index > 0) delete chunkOptions.reply_parameters;
+            if (index < chunks.length - 1) delete chunkOptions.reply_markup;
+            if (chunk.entities?.length) chunkOptions.entities = chunk.entities;
+            const message = await sendOne(chatId, chunk.text, chunkOptions);
+            await onSent?.(message);
+            sent.push(message);
         }
         return sent;
     }
 
     async function send(chatId: number, text: string, options?: Parameters<Api['sendMessage']>[2]) {
-        const sent = await sendAll(chatId, text, options);
+        const sent = await sendChunks(
+            chatId,
+            splitText(text).map((text) => ({ text })),
+            options,
+        );
         return sent.at(-1)!;
+    }
+
+    async function sendMarkdown(
+        chatId: number,
+        markdown: string,
+        options:
+            | Omit<NonNullable<Parameters<Api['sendMessage']>[2]>, 'parse_mode' | 'entities'>
+            | undefined,
+        onSent: (message: Message.TextMessage) => Promise<void>,
+    ) {
+        const rendered = renderMarkdown(markdown, { underline: false });
+        const chunks = rendered.text.trim()
+            ? splitMessage(rendered, { maxLength: maxMessageLength })
+            : splitText(markdown).map((text) => ({ text }));
+        return sendChunks(chatId, chunks, options, onSent);
     }
 
     async function canSend(chatId: number, topicId: number) {
@@ -136,5 +157,43 @@ export function createTelegramDelivery(db: Db, api: Api) {
         }
     }
 
-    return { send, sendAll, canSend, getChatMember };
+    async function sendEphemeralReply(message: Message, receiverUserId: number, text: string) {
+        const id = message.ephemeral_message_id;
+        if (id !== undefined && Date.now() - message.date * 1000 >= 15_000) return;
+
+        try {
+            return await api.sendMessage(message.chat.id, text, {
+                // Non-forum replies can have a thread ID, but sendMessage only accepts topic IDs.
+                message_thread_id: message.is_topic_message ? message.message_thread_id : undefined,
+                ephemeral_message_parameters: { receiver_user_id: receiverUserId },
+                reply_parameters: id === undefined ? undefined : { ephemeral_message_id: id },
+                protect_content: true,
+                link_preview_options: { is_disabled: true },
+            });
+        } catch (error) {
+            if (
+                !(error instanceof GrammyError) ||
+                (error.error_code !== 400 && error.error_code !== 403)
+            )
+                throw error;
+            // An expired command or a chat without ephemeral send rights has no public fallback.
+            console.warn('Telegram rejected an ephemeral reply:', error.error_code);
+        }
+    }
+
+    async function editEphemeralReply(chatId: number, userId: number, id: number, text: string) {
+        try {
+            await api.editEphemeralMessageText(chatId, userId, id, text, {
+                link_preview_options: { is_disabled: true },
+            });
+        } catch (error) {
+            // Retrying the whole command here could send another placeholder.
+            console.warn(
+                'Could not edit an ephemeral reply:',
+                error instanceof GrammyError ? error.error_code : 'request failed',
+            );
+        }
+    }
+
+    return { send, sendMarkdown, canSend, getChatMember, sendEphemeralReply, editEphemeralReply };
 }

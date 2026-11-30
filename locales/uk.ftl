@@ -40,6 +40,7 @@ character-user-selected = { $user } обрав(ла) { $name }.
 character-change-failed = Не вдалося змінити персонажа.
 language-usage = Використовуйте /language ru, en, uk, pt, hi або id.
 language-set = Мова: { $locale }
+shell-admin-only = Змінювати налаштування shell можуть лише адміністратори Слюші.
 shell-usage = Використовуйте /shell on або /shell off.
 shell-set = Shell: { $mode }.
 hatemode-on = Хейтмод увімкнено.
@@ -52,6 +53,7 @@ image-history-unsupported = В історії є зображення, які о
 image-session-unsupported = У цій сесії є зображення, які обрана модель не підтримує. Оберіть іншу модель або використайте /forget.
 image-unavailable = Зображення більше недоступне або перевищує ліміт 20 МБ.
 reply-failed = Не вдалося згенерувати відповідь. Спробуйте ще раз.
+reply-training-denied = OpenCode Go заблокував цю модель, тому що вона навчається на даних запитів. Виберіть у налаштуваннях модель без позначки про навчання.
 help = Команди:
     /start — привітання та налаштування (у приватному чаті)
     /help — показати цю довідку
@@ -63,6 +65,6 @@ help = Команди:
     Для адміністраторів:
     /language <ru|en|uk|pt|hi|id> — мова чату
     /hatemode — перемкнути хейтмод
-    /shell <on|off> — увімкнути або вимкнути shell
+    /shell <on|off> — увімкнути або вимкнути shell (лише для адміністраторів Слюші)
     /forget — почати контекст розмови з нуля
     /lobotomy confirm — скинути контекст і видалити файли чату

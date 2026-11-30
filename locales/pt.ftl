@@ -40,6 +40,7 @@ character-user-selected = { $user } selecionou { $name }.
 character-change-failed = Não foi possível alterar o personagem.
 language-usage = Use /language ru, en, uk, pt, hi ou id.
 language-set = Idioma: { $locale }
+shell-admin-only = Só os administradores do Slusha podem alterar as configurações do shell.
 shell-usage = Use /shell on ou /shell off.
 shell-set = Shell: { $mode }.
 hatemode-on = Hatemode ativado.
@@ -52,6 +53,7 @@ image-history-unsupported = Esta conversa contém imagens que o modelo seleciona
 image-session-unsupported = Esta sessão contém imagens que o modelo selecionado não suporta. Escolha outro modelo ou use /forget.
 image-unavailable = Esta imagem não está mais disponível ou excede o limite de 20 MB.
 reply-failed = Não foi possível gerar uma resposta. Tente novamente.
+reply-training-denied = O OpenCode Go bloqueou este modelo porque ele treina com dados das solicitações. Escolha nas configurações um modelo sem a indicação de treinamento.
 help = Comandos:
     /start — saudação e configurações (em chat privado)
     /help — mostrar esta ajuda
@@ -63,6 +65,6 @@ help = Comandos:
     Comandos de admin:
     /language <ru|en|uk|pt|hi|id> — idioma do chat
     /hatemode — alternar hatemode
-    /shell <on|off> — ativar ou desativar shell
+    /shell <on|off> — ativar ou desativar shell (apenas administradores do Slusha)
     /forget — iniciar novo contexto de conversa
     /lobotomy confirm — reiniciar contexto e apagar arquivos do chat

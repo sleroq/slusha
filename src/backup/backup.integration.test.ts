@@ -1,9 +1,13 @@
-import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
-import { mkdtemp, mkdir, readdir, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createModels, fauxProvider } from '@earendil-works/pi-ai';
 import postgres from 'postgres';
+import { createAgentSessions, PostgresStorage, type AgentActions } from '../agent';
+import { createDb } from '../db/client';
+import { migrateDb } from '../db/migrate';
+import { events } from '../db/schema';
 import { createSandbox } from '../sandbox';
 import { createBackup, restoreBackup, scheduleBackups } from './index';
 
@@ -11,7 +15,7 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 const available = databaseUrl && Bun.which('pg_dump') && Bun.which('pg_restore');
 
 test.skipIf(!available)(
-    'backs up live WAL and PostgreSQL and restores a selected set',
+    'backs up PostgreSQL (events, durable sessions, workspaces) and restores a selected set',
     async () => {
         if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
 
@@ -23,99 +27,145 @@ test.skipIf(!available)(
         sourceUrl.pathname = `/${sourceName}`;
         const targetUrl = new URL(databaseUrl);
         targetUrl.pathname = `/${targetName}`;
-        let source: ReturnType<typeof postgres> | undefined;
-        let target: ReturnType<typeof postgres> | undefined;
-        let sqlite: Database | undefined;
+        let source: ReturnType<typeof createDb> | undefined;
+        let target: ReturnType<typeof createDb> | undefined;
+        let sourceSessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
+        let targetSessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
         try {
             await admin.unsafe(`CREATE DATABASE "${sourceName}"`);
             await admin.unsafe(`CREATE DATABASE "${targetName}"`);
-            source = postgres(sourceUrl.toString());
-            target = postgres(targetUrl.toString());
-            await source`CREATE TABLE events (value text)`;
-            await source`INSERT INTO events VALUES ('before')`;
-            const dataDir = join(dir, 'data');
-            const backupDir = join(dir, 'backups');
-            await mkdir(join(dataDir, 'sessions'), { recursive: true });
-            await mkdir(join(dataDir, 'workspaces'));
-            sqlite = new Database(join(dataDir, 'sessions', '1_2.sqlite'));
-            sqlite.exec(
-                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE events (value TEXT); INSERT INTO events VALUES ('before');",
+            source = createDb(sourceUrl.toString());
+            target = createDb(targetUrl.toString());
+            await migrateDb(source.db);
+            await migrateDb(target.db);
+
+            await source.db.insert(events).values({
+                updateId: 1,
+                chatId: 1,
+                topicId: 2,
+                messageId: 1,
+                userId: 1,
+                kind: 'message',
+                payload: { text: 'before' },
+                occurredAt: new Date(),
+            });
+            const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'test' }] });
+            const models = createModels();
+            models.setProvider(faux.provider);
+            const actions: AgentActions = {
+                async reply() {},
+                async react() {},
+                async shell() {
+                    return '';
+                },
+            };
+            sourceSessions = await createAgentSessions({
+                storage: await PostgresStorage.open(source.sql),
+                models,
+                actions,
+            });
+            await sourceSessions.append(
+                { chatId: 1, topicId: 2 },
+                { id: 10, generation: 0, text: 'before session' },
             );
-            expect(Bun.file(join(dataDir, 'sessions', '1_2.sqlite-wal')).size).toBeGreaterThan(0);
-            const sandbox = createSandbox({ rootDir: join(dataDir, 'workspaces') });
+            const sandbox = createSandbox({ db: source.db });
             expect(await sandbox.execute({ chatId: 1, command: 'echo original > /file' })).toEqual({
                 stdout: '',
                 stderr: '',
                 exitCode: 0,
             });
+
+            const backupDir = join(dir, 'backups');
             const backupSet = await createBackup({
                 databaseUrl: sourceUrl.toString(),
-                dataDir,
                 backupDir,
             });
-            await source`INSERT INTO events VALUES ('after')`;
-            sqlite.exec("INSERT INTO events VALUES ('after')");
+
+            await source.db.insert(events).values({
+                updateId: 2,
+                chatId: 1,
+                topicId: 2,
+                messageId: 2,
+                userId: 1,
+                kind: 'message',
+                payload: { text: 'after' },
+                occurredAt: new Date(),
+            });
+            await sourceSessions.append(
+                { chatId: 1, topicId: 2 },
+                { id: 11, generation: 0, text: 'after session' },
+            );
             expect(await sandbox.execute({ chatId: 1, command: 'echo changed > /file' })).toEqual({
                 stdout: '',
                 stderr: '',
                 exitCode: 0,
             });
             await sandbox.close();
-            const restoredDir = join(dir, 'restored');
+            await sourceSessions.close();
+            sourceSessions = undefined;
+
             expect(
                 restoreBackup({
                     databaseUrl: targetUrl.toString(),
-                    dataDir: restoredDir,
                     backupSet,
                     replace: false,
                 }),
             ).rejects.toThrow('explicit replacement');
-            await target`CREATE TABLE events (value text)`;
-            await target`INSERT INTO events VALUES ('old target')`;
+            await target.db.insert(events).values({
+                updateId: 99,
+                chatId: 1,
+                topicId: 2,
+                messageId: 99,
+                userId: 1,
+                kind: 'message',
+                payload: { text: 'old target' },
+                occurredAt: new Date(),
+            });
             await restoreBackup({
                 databaseUrl: targetUrl.toString(),
-                dataDir: restoredDir,
                 backupSet,
                 replace: true,
             });
-            expect([...(await target`SELECT value FROM events`)]).toEqual([{ value: 'before' }]);
-            const restored = new Database(join(restoredDir, 'sessions', '1_2.sqlite'), {
-                readonly: true,
+
+            const restoredEvents = await target.db.select().from(events);
+            expect(restoredEvents.map((row) => row.updateId)).toEqual([1]);
+            targetSessions = await createAgentSessions({
+                storage: await PostgresStorage.open(target.sql),
+                models,
+                actions,
             });
-            try {
-                expect(restored.query('SELECT value FROM events').all()).toEqual([
-                    { value: 'before' },
-                ]);
-            } finally {
-                restored.close();
-            }
-            const restoredSandbox = createSandbox({ rootDir: join(restoredDir, 'workspaces') });
+            expect(targetSessions.discovered).toEqual([{ chatId: 1, topicId: 2 }]);
+            expect(await targetSessions.checkpoint({ chatId: 1, topicId: 2 })).toEqual({
+                generation: 0,
+                eventId: 10,
+            });
+            await targetSessions.close();
+            targetSessions = undefined;
+
+            const restoredSandbox = createSandbox({ db: target.db });
             expect(await restoredSandbox.execute({ chatId: 1, command: 'cat /file' })).toEqual({
                 stdout: 'original\n',
                 stderr: '',
                 exitCode: 0,
             });
             await restoredSandbox.close();
-            await symlink(
-                join(dataDir, 'workspaces', '1.json'),
-                join(dataDir, 'workspaces', 'bad.json'),
-            );
+
+            const badSet = join(dir, 'invalid-set');
+            await mkdir(badSet);
             expect(
-                createBackup({ databaseUrl: sourceUrl.toString(), dataDir, backupDir }),
-            ).rejects.toThrow('not a regular file');
-            expect(await readdir(backupDir)).toEqual([backupSet.split('/').at(-1)!]);
+                restoreBackup({
+                    databaseUrl: targetUrl.toString(),
+                    backupSet: badSet,
+                    replace: true,
+                }),
+            ).rejects.toThrow();
+
+            const brokenUrl = new URL(sourceUrl.toString());
+            brokenUrl.pathname = '/nonexistent_backup_db';
             const cli = Bun.spawn(
-                [
-                    'bun',
-                    join(import.meta.dir, 'cli.ts'),
-                    'backup',
-                    '--data-dir',
-                    dataDir,
-                    '--backup-dir',
-                    backupDir,
-                ],
+                ['bun', join(import.meta.dir, 'cli.ts'), 'backup', '--backup-dir', backupDir],
                 {
-                    env: { ...process.env, DATABASE_URL: sourceUrl.toString() },
+                    env: { ...process.env, DATABASE_URL: brokenUrl.toString() },
                     stdout: 'pipe',
                     stderr: 'pipe',
                 },
@@ -124,12 +174,8 @@ test.skipIf(!available)(
                 (await new Response(cli.stdout).text()) + (await new Response(cli.stderr).text());
             expect(await cli.exited).not.toBe(0);
             expect(output).not.toContain(decodeURIComponent(sourceUrl.password));
-            await rm(join(dataDir, 'workspaces', 'bad.json'));
-            const stop = scheduleBackups(
-                { databaseUrl: sourceUrl.toString(), dataDir, backupDir },
-                50,
-                2,
-            );
+
+            const stop = scheduleBackups({ databaseUrl: sourceUrl.toString(), backupDir }, 50, 2);
             const observed = new Set<string>();
             try {
                 const deadline = Date.now() + 10_000;
@@ -156,7 +202,7 @@ test.skipIf(!available)(
                 );
             }
             const stopDefault = scheduleBackups(
-                { databaseUrl: sourceUrl.toString(), dataDir, backupDir },
+                { databaseUrl: sourceUrl.toString(), backupDir },
                 50,
             );
             try {
@@ -191,7 +237,7 @@ test.skipIf(!available)(
             ];
             for (const name of seeded) await mkdir(join(backupDir, name));
             const stopTiered = scheduleBackups(
-                { databaseUrl: sourceUrl.toString(), dataDir, backupDir },
+                { databaseUrl: sourceUrl.toString(), backupDir },
                 50,
                 { recent: 2, hourly: 2, daily: 2 },
             );
@@ -219,9 +265,10 @@ test.skipIf(!available)(
             const days = new Set(remaining.map((name) => name.slice(7, 17)));
             expect(days.size).toBeGreaterThanOrEqual(3);
         } finally {
-            sqlite?.close();
-            await source?.end();
-            await target?.end();
+            await sourceSessions?.close();
+            await targetSessions?.close();
+            await source?.close();
+            await target?.close();
             await admin.unsafe(`DROP DATABASE IF EXISTS "${sourceName}"`);
             await admin.unsafe(`DROP DATABASE IF EXISTS "${targetName}"`);
             await admin.end();

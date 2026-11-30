@@ -1,12 +1,13 @@
-import { mkdir } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { Api } from 'grammy';
 import { createModels } from '@earendil-works/pi-ai/models';
-import { opencodeGoProvider } from '@earendil-works/pi-ai/providers/opencode-go';
-import { createAgentSessions } from './agent';
+import { createAgentSessions, PostgresStorage } from './agent';
+import { createOpenCodeCatalog } from './agent/models';
+import type { ReminderActions } from './agent/reminders';
 import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
 import { createAgentActions, createConversationHandler } from './bot/conversation';
+import { reminderSource } from './bot/events';
 import { pendingRuns, resumeRequest, startRecovery } from './bot/recovery';
 import { createCharacters } from './characters';
 import { createNameGenerator } from './characters/generation';
@@ -17,6 +18,7 @@ import { createSearch } from './search';
 import { createConfigHandler, createSettings } from './settings';
 import { createIngestion } from './telegram/ingestion';
 import { pollingApi } from './telegram/api';
+import { createTelegramTyping } from './telegram/typing';
 import { startTelemetry } from './telemetry';
 
 function required(name: string) {
@@ -38,14 +40,12 @@ const botToken = required('BOT_TOKEN');
 if (!process.env.OPENCODE_API_KEY && process.env.OPENCODE_TOKEN)
     process.env.OPENCODE_API_KEY = process.env.OPENCODE_TOKEN;
 required('OPENCODE_API_KEY');
-const dataDir = resolve(process.env.DATA_DIR ?? './data');
-await mkdir(dataDir, { recursive: true });
-const sandboxEnabled = process.env.SANDBOX_ENABLED !== 'false';
-const sandbox = createSandbox({ rootDir: resolve(dataDir, 'workspaces') });
-if (sandboxEnabled) await sandbox.recover();
 const databaseUrl = required('DATABASE_URL');
-const { db, close: closeDb } = createDb(databaseUrl);
+const { db, sql, close: closeDb } = createDb(databaseUrl);
 await migrateDb(db);
+const sandboxEnabled = process.env.SANDBOX_ENABLED !== 'false';
+const sandbox = createSandbox({ db });
+if (sandboxEnabled) await sandbox.recover();
 
 const telegramApiRoot = process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org';
 const api = new Api(botToken, { apiRoot: telegramApiRoot });
@@ -54,6 +54,11 @@ void Promise.all([
     api.setMyCommands([
         { command: 'start', description: 'Приветствие и настройки' },
         { command: 'help', description: 'Список команд' },
+        {
+            command: 'trace',
+            description: 'Открыть трассировку ответа (админ бота)',
+            is_ephemeral: true,
+        },
         { command: 'character', description: 'Выбор персонажа' },
         { command: 'budget', description: 'Остаток недельного лимита' },
         { command: 'optout', description: 'Отключить обработку ваших сообщений' },
@@ -68,6 +73,11 @@ void Promise.all([
         [
             { command: 'start', description: 'Greet and open settings' },
             { command: 'help', description: 'Show command list' },
+            {
+                command: 'trace',
+                description: 'Open the reply trace (bot admin)',
+                is_ephemeral: true,
+            },
             { command: 'character', description: 'View or change character' },
             { command: 'budget', description: 'Check weekly budget' },
             { command: 'optout', description: 'Stop sending your messages to AI' },
@@ -84,6 +94,16 @@ void Promise.all([
 const adminIds = (process.env.BOT_ADMIN_IDS ?? '').split(',').filter(Boolean).map(Number);
 if (adminIds.some((id) => !Number.isSafeInteger(id) || id <= 0))
     throw new Error('BOT_ADMIN_IDS must be comma-separated Telegram user IDs');
+const defaultAllowedChatIds = (process.env.ALLOWED_CHAT_IDS ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+if (
+    defaultAllowedChatIds.some(
+        (id) => !/^-?\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) === 0,
+    )
+)
+    throw new Error('ALLOWED_CHAT_IDS must be comma-separated Telegram chat IDs');
 
 const tracing = startTelemetry({
     LANGFUSE_PUBLIC_KEY: process.env.LANGFUSE_PUBLIC_KEY,
@@ -91,17 +111,18 @@ const tracing = startTelemetry({
     LANGFUSE_BASE_URL: process.env.LANGFUSE_BASE_URL,
 });
 const models = createModels();
-models.setProvider(opencodeGoProvider());
-const catalog = models.getModels('opencode-go');
-const modelIds = catalog.map((model) => model.id);
+const catalog = createOpenCodeCatalog({ models, apiKey: process.env.OPENCODE_API_KEY! });
+await catalog.refresh();
 const defaultModel = process.env.DEFAULT_MODEL ?? 'deepseek-v4.1-flash';
-const imageModels = new Set(
-    catalog.filter((model) => model.input.includes('image')).map((model) => model.id),
-);
+const imageModels = catalog.imageModels;
+const defaultWhitelistEnabled =
+    process.env.WHITELIST_ENABLED === 'true' || defaultAllowedChatIds.length > 0;
 const settings = createSettings(db, {
-    models: modelIds,
+    models: () => catalog.modelIds(),
     defaultModel,
     defaultShellEnabled: sandboxEnabled,
+    defaultWhitelistEnabled,
+    defaultAllowedChatIds,
 });
 const budgets = createBudgets(db, {
     user: limit('USER_WEEKLY_TOKENS'),
@@ -113,9 +134,12 @@ const characters = createCharacters({
     db,
     generateNames: createNameGenerator({ models, settings, budgets }),
 });
+const typing = createTelegramTyping(api);
 const actions = createAgentActions({
     db,
     api,
+    typing,
+    settings,
     async shell(key, command) {
         if (!sandboxEnabled) throw new Error('Sandbox is disabled');
         const effective = await settings.resolve(key.chatId, 0);
@@ -128,20 +152,32 @@ const actions = createAgentActions({
         return `${result.stdout}\n${result.stderr}\nExit code: ${result.exitCode}`;
     },
 });
+const storage = await PostgresStorage.open(sql);
+// Overdue tasks can wake as soon as sessions open, before the chat handler is ready.
+const reminderHandler = Promise.withResolvers<ReminderActions['fire']>();
 const sessions = await createAgentSessions({
-    dataDir: resolve(dataDir, 'sessions'),
+    storage,
     models,
+    readAgentFile: sandbox.readAgentFile,
     actions: {
         ...actions,
         search: process.env.RADIUS_TOKEN ? createSearch(process.env.RADIUS_TOKEN) : undefined,
     },
+    reminders: {
+        source: (key) => reminderSource(db, settings, key),
+        fire: async (...args) => (await reminderHandler.promise)(...args),
+    },
     telemetry: tracing.telemetry,
-    recoverOnStartup: (key) => resumeRequest(pending, key),
+    recoverOnStartup: async (key) => {
+        if (!(await settings.isChatAllowed(key.chatId))) return undefined;
+        return resumeRequest(pending, key);
+    },
 });
 const recovery = startRecovery(sessions, budgets, pending);
 const processUpdate = createConversationHandler({
     db,
     api,
+    typing,
     botId: me.id,
     botUsername: me.username,
     botToken,
@@ -153,24 +189,43 @@ const processUpdate = createConversationHandler({
     imageModels,
     adminIds,
     groupReplyAgeMs,
+    lookupTrace: tracing.lookupTrace,
     webAppUrl: process.env.WEB_APP_URL,
     resetFiles: (chatId) => sandbox.resetFiles({ chatId }),
     waitForRecovery: (chatId) => recovery.waitForChat(chatId),
 });
+reminderHandler.resolve(processUpdate.processReminder);
 const ingestion = createIngestion({
     db,
     processUpdate,
     api: pollingApi(api),
     onError: (error) => console.error('Telegram ingestion:', error),
 });
-const configHandler = createConfigHandler({ db, botToken, adminIds, settings, api });
+const configHandler = createConfigHandler({
+    db,
+    botToken,
+    adminIds,
+    settings,
+    api,
+    refreshModels: () => catalog.refresh(),
+    modelDisplay: catalog.optionDisplay,
+    reasoningLevels: catalog.reasoningLevels,
+});
 const webRoot = resolve('web/build');
 const server = Bun.serve({
     hostname: process.env.WEB_HOST ?? '0.0.0.0',
     port: Number(process.env.WEB_PORT ?? 8080),
     async fetch(request) {
         const url = new URL(request.url);
-        if (url.pathname === '/healthz') return new Response('ok');
+        if (url.pathname === '/healthz') {
+            if (!ingestion.isHealthy()) return new Response('unhealthy: polling', { status: 503 });
+            try {
+                await sql`SELECT 1`;
+                return new Response('ok');
+            } catch {
+                return new Response('unhealthy: db', { status: 503 });
+            }
+        }
         if (url.pathname === '/api/config') return configHandler(request);
         if (url.pathname.startsWith('/api/')) return new Response('Not found', { status: 404 });
         if (request.method !== 'GET' && request.method !== 'HEAD')
@@ -194,7 +249,7 @@ const server = Bun.serve({
 
 await ingestion.start();
 const stopBackups = scheduleBackups(
-    { databaseUrl, dataDir, backupDir: resolve(process.env.BACKUP_DIR ?? `${dataDir}/backups`) },
+    { databaseUrl, backupDir: resolve(process.env.BACKUP_DIR ?? './backups') },
     (limit('BACKUP_INTERVAL_SECONDS') ?? 60) * 1000,
     {
         recent: limit('BACKUP_KEEP') ?? 10,

@@ -15,6 +15,8 @@ import { createTelegramAdapter, type TelegramAdapter } from '@slusha/mini-app/te
 import type { ConfigField, ConfigSelection } from '../../../shared/config-contract.ts';
 import { createSettingsSession } from '../features/settings/session.ts';
 import {
+    AdminBadge,
+    ChatMembership,
     EditorView,
     PersonalView,
     ScopeView,
@@ -508,7 +510,13 @@ function SettingsApp(props: SettingsAppProps) {
         setDialog();
     }
 
-    function openChats(type: 'private' | 'group') {
+    function openChatSettings(type: 'private' | 'group') {
+        const config = data();
+        if (type === 'private' && config && !config.isAdmin) {
+            const chat = config.chats.find((item) => item.type === 'private');
+            if (chat) requestSelection({ scope: 'private', chatId: chat.id });
+            return;
+        }
         setChatType(type);
         setChatSearch('');
         setDialog('chat');
@@ -572,6 +580,13 @@ function SettingsApp(props: SettingsAppProps) {
                 </Show>
                 <h1 ref={(element) => (heading = element)} tabindex={-1}>
                     {pageTitle()}
+                    <Show
+                        when={
+                            props.route.selection?.scope === 'global' && data()?.scope === 'global'
+                        }
+                    >
+                        <AdminBadge />
+                    </Show>
                 </h1>
             </header>
             <Show when={session.query.isFetching && session.fields().length > 0}>
@@ -657,7 +672,7 @@ function SettingsApp(props: SettingsAppProps) {
                         onReset={requestReset}
                         onCancelReset={session.cancelReset}
                         isDirty={session.draft.isDirty}
-                        onScope={openChats}
+                        onScope={openChatSettings}
                         onGlobal={() => requestSelection({ scope: 'global' })}
                         onPrompts={() => routeTo(props.route.selection!, 'section', 'prompts')}
                     />
@@ -705,6 +720,10 @@ function SettingsApp(props: SettingsAppProps) {
                             {(chat) => (
                                 <button
                                     type="button"
+                                    aria-labelledby={`chat-name-${chat.id}`}
+                                    aria-describedby={
+                                        data()?.isAdmin ? `chat-membership-${chat.id}` : undefined
+                                    }
                                     onClick={() => {
                                         setDialog();
                                         requestSelection({
@@ -713,7 +732,15 @@ function SettingsApp(props: SettingsAppProps) {
                                         });
                                     }}
                                 >
-                                    {chat.title}
+                                    <span class="chat-picker-name" id={`chat-name-${chat.id}`}>
+                                        {chat.title}
+                                    </span>
+                                    <Show when={data()?.isAdmin}>
+                                        <ChatMembership
+                                            id={`chat-membership-${chat.id}`}
+                                            status={chat.membership}
+                                        />
+                                    </Show>
                                 </button>
                             )}
                         </For>

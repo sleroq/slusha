@@ -1,16 +1,10 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-    createModels,
-    fauxAssistantMessage,
-    fauxProvider,
-    fauxToolCall,
-} from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
-import { createAgentSessions } from '../agent';
+import { fauxCodemodeCall } from '../agent/codemode-fixture';
+import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events } from '../db/schema';
 import { createBudgets } from './budget';
@@ -19,7 +13,7 @@ import { pendingRuns, recoverRuns, resumeRequest } from './recovery';
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
 test.skipIf(!databaseUrl)(
-    'a restored older SQLite run never resumes for a different pending update',
+    'a persisted older run never resumes for a different pending update',
     async () => {
         if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
 
@@ -28,8 +22,7 @@ test.skipIf(!databaseUrl)(
         await admin.unsafe(`CREATE SCHEMA ${schema}`);
         const url = new URL(databaseUrl);
         url.searchParams.set('options', `-c search_path=${schema}`);
-        const { db, close } = createDb(url.toString());
-        const dir = await mkdtemp(join(tmpdir(), 'slusha-mismatch-'));
+        const { db, sql, close } = createDb(url.toString());
         let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
         try {
             await migrate(db, {
@@ -72,7 +65,7 @@ test.skipIf(!databaseUrl)(
                 [
                     process.execPath,
                     join(import.meta.dir, 'pending-run-fixture.ts'),
-                    dir,
+                    url.toString(),
                     '-100',
                     '7',
                     String(old.id),
@@ -100,14 +93,14 @@ test.skipIf(!databaseUrl)(
             const replies: string[] = [];
             faux.setResponses([
                 fauxAssistantMessage(
-                    [fauxToolCall('send_reply', { targetRef: 'm501', text: 'stale' })],
+                    [fauxCodemodeCall('send_reply', { targetRef: 'm501', text: 'stale' })],
                     { stopReason: 'toolUse' },
                 ),
             ]);
             const pending = await pendingRuns(db, 15 * 60_000);
             expect(resumeRequest(pending, key)).toBe('503');
             sessions = await createAgentSessions({
-                dataDir: dir,
+                storage: await PostgresStorage.open(sql),
                 models,
                 recoverOnStartup: (scope) => resumeRequest(pending, scope),
                 actions: {
@@ -129,7 +122,6 @@ test.skipIf(!databaseUrl)(
             await close();
             await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
             await admin.end();
-            await rm(dir, { recursive: true, force: true });
         }
     },
     30_000,

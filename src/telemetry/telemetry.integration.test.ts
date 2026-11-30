@@ -1,7 +1,13 @@
 import { expect, test } from 'bun:test';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
-import { createRegistry, Harness, MemoryStorage } from '@earendil-works/pi-durable';
+import {
+    createModels,
+    fauxAssistantMessage,
+    fauxProvider,
+    fauxToolCall,
+} from '@earendil-works/pi-ai';
+import { createRegistry, defineTool, Harness, MemoryStorage } from '@earendil-works/pi-durable';
+import { obj } from '@earendil-works/pi-schema';
 import { startTelemetry } from './index';
 
 test('exports the durable and model span tree on shutdown without exposing message content', async () => {
@@ -42,7 +48,10 @@ test('exports the durable and model span tree on shutdown without exposing messa
     callbackSpan!.addEvent('too.late');
 
     const faux = fauxProvider({ provider: 'test', models: [{ id: 'model' }] });
-    faux.setResponses([fauxAssistantMessage('private response')]);
+    faux.setResponses([
+        fauxAssistantMessage([fauxToolCall('lookup', {})], { stopReason: 'toolUse' }),
+        fauxAssistantMessage('private response'),
+    ]);
     const models = createModels();
     models.setProvider(faux.provider);
 
@@ -53,7 +62,19 @@ test('exports the durable and model span tree on shutdown without exposing messa
     );
     try {
         const root = await harness.root(BACKGROUND_CONTEXT, {
-            agent: { model: { provider: 'test', modelId: 'model' } },
+            agent: {
+                model: { provider: 'test', modelId: 'model' },
+                tools: [
+                    defineTool({
+                        name: 'lookup',
+                        description: 'Look up an answer.',
+                        parameters: obj({}),
+                        async execute() {
+                            return { output: [{ type: 'text', text: 'private tool result' }] };
+                        },
+                    }),
+                ],
+            },
         });
         const submission = await root.submit(
             { type: 'input', content: 'private prompt' },
@@ -73,6 +94,7 @@ test('exports the durable and model span tree on shutdown without exposing messa
     const body = requests.map((request) => request.body).join('');
     expect(body).not.toContain('private prompt');
     expect(body).not.toContain('private response');
+    expect(body).not.toContain('private tool result');
     expect(body).not.toContain('test-secret');
 
     const spans = requests.flatMap((request) =>
@@ -88,11 +110,61 @@ test('exports the durable and model span tree on shutdown without exposing messa
         2,
     );
     expect(host.events.map((event: any) => event.name)).toEqual(['host.ready']);
-    const model = spans.find((span: any) => span.name.startsWith('pi.ai.'));
+    const submit = spans.find((span: any) => span.name === 'pi.durable.submit');
+    expect(submit).toBeDefined();
+    const run = spans.filter((span: any) => span.traceId === submit.traceId);
+    expect(run.filter((span: any) => !span.parentSpanId)).toEqual([submit]);
+    const phases = spans.filter((span: any) => span.name === 'pi.durable.phase');
+    expect(phases.length).toBeGreaterThan(1);
+    expect(phases.every((span: any) => span.traceId === submit.traceId)).toBe(true);
+    expect(
+        phases.some((span: any) => JSON.parse(attribute(span, 'output') ?? '{}').tool === 'lookup'),
+    ).toBe(true);
+    const requestsInRun = run.filter((span: any) => span.name === 'pi.ai.request');
+    const stopReasons = requestsInRun.map(
+        (span: any) => JSON.parse(attribute(span, 'output') ?? '{}').stopReason,
+    );
+    expect(stopReasons).toHaveLength(2);
+    expect(stopReasons).toContain('toolUse');
+    expect(stopReasons).toContain('stop');
+    const model = requestsInRun.find(
+        (span: any) => JSON.parse(attribute(span, 'output') ?? '{}').stopReason === 'stop',
+    );
     expect(model).toBeDefined();
     const parent = spans.find(
         (span: any) => span.spanId === model.parentSpanId && span.traceId === model.traceId,
     );
     expect(parent).toBeDefined();
     expect(parent.name.startsWith('pi.durable.')).toBe(true);
+
+    function attribute(
+        span: { attributes: { key: string; value: { stringValue?: string } }[] },
+        field: string,
+    ) {
+        return span.attributes.find(({ key }) => key === `langfuse.observation.${field}`)?.value
+            .stringValue;
+    }
+    expect(JSON.parse(attribute(parent, 'input') ?? '{}')).toMatchObject({
+        kind: 'run',
+        phase: expect.any(String),
+    });
+    expect(JSON.parse(attribute(parent, 'output') ?? '{}')).toMatchObject({
+        status: 'ok',
+        outcome: expect.any(String),
+    });
+    expect(attribute(model, 'type')).toBe('generation');
+    expect(attribute(model, 'model.name')).toBe('model');
+    expect(JSON.parse(attribute(model, 'input') ?? '{}')).toMatchObject({
+        provider: 'test',
+        model: 'model',
+    });
+    expect(JSON.parse(attribute(model, 'output') ?? '{}')).toMatchObject({
+        status: 'ok',
+        stopReason: 'stop',
+    });
+    expect(JSON.parse(attribute(model, 'usage_details') ?? '{}')).toMatchObject({
+        input: expect.any(Number),
+        output: expect.any(Number),
+    });
+    expect(JSON.parse(attribute(model, 'cost_details') ?? '{}')).toEqual({ total: 0 });
 });

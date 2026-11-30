@@ -1,22 +1,17 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-    createModels,
-    fauxAssistantMessage,
-    fauxProvider,
-    fauxToolCall,
-} from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { Api } from 'grammy';
 import postgres from 'postgres';
-import { createAgentSessions } from '../agent';
+import { fauxCodemodeCall } from '../agent/codemode-fixture';
+import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events, optOuts, updates } from '../db/schema';
 import { createSettings } from '../settings';
 import { createIngestion } from '../telegram/ingestion';
+import { createTelegramTyping } from '../telegram/typing';
 import { createBudgets } from './budget';
 import { createAgentActions, createConversationHandler } from './conversation';
 import { pendingRuns, recoverRuns, resumeRequest } from './recovery';
@@ -33,8 +28,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
         await admin.unsafe(`CREATE SCHEMA ${schema}`);
         const url = new URL(databaseUrl);
         url.searchParams.set('options', `-c search_path=${schema}`);
-        const { db, close } = createDb(url.toString());
-        const dir = await mkdtemp(join(tmpdir(), 'slusha-replay-'));
+        const { db, sql, close } = createDb(url.toString());
         let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
         let ingestion: ReturnType<typeof createIngestion> | undefined;
         try {
@@ -112,14 +106,22 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                     });
                 },
             });
+            const settings = createSettings(db, { models: ['test'], defaultModel: 'test' });
+            const typing = createTelegramTyping(api);
             const actions = createAgentActions({
                 db,
                 api,
+                typing,
+                settings,
                 async shell() {
                     return '';
                 },
             });
-            sessions = await createAgentSessions({ dataDir: dir, models, actions });
+            sessions = await createAgentSessions({
+                storage: await PostgresStorage.open(sql),
+                models,
+                actions,
+            });
             await sessions.append(key, {
                 id: hidden.id,
                 generation: 0,
@@ -133,7 +135,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                     [
                         process.execPath,
                         join(import.meta.dir, 'pending-run-fixture.ts'),
-                        dir,
+                        url.toString(),
                         '42',
                         '0',
                         String(original.id),
@@ -165,7 +167,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                     );
                     return fauxAssistantMessage(
                         [
-                            fauxToolCall('send_reply', {
+                            fauxCodemodeCall('send_reply', {
                                 targetRef: 'm501',
                                 text: 'sanitized reply',
                             }),
@@ -179,7 +181,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
             expect(resumeRequest(pending, key)).toBeUndefined();
             const budgets = createBudgets(db, {});
             sessions = await createAgentSessions({
-                dataDir: dir,
+                storage: await PostgresStorage.open(sql),
                 models,
                 actions,
                 recoverOnStartup: (scope) => resumeRequest(pending, scope),
@@ -203,7 +205,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                     secondCrash === 'approved' ? '501' : undefined,
                 );
                 sessions = await createAgentSessions({
-                    dataDir: dir,
+                    storage: await PostgresStorage.open(sql),
                     models,
                     actions,
                     recoverOnStartup: (scope) => resumeRequest(retryPending, scope),
@@ -226,11 +228,12 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
             const handlerOptions = {
                 db,
                 api,
+                typing,
                 sessions,
                 botId: 99,
                 botUsername: 'slusha_bot',
                 botToken: 'test',
-                settings: createSettings(db, { models: ['test'], defaultModel: 'test' }),
+                settings,
                 budgets,
                 imageModels: new Set(['test']),
                 adminIds: [42],
@@ -260,7 +263,11 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
             ingestion = undefined;
             await sessions.close();
 
-            sessions = await createAgentSessions({ dataDir: dir, models, actions });
+            sessions = await createAgentSessions({
+                storage: await PostgresStorage.open(sql),
+                models,
+                actions,
+            });
             await createConversationHandler({ ...handlerOptions, sessions })(update, {
                 deferReply: false,
             });
@@ -280,7 +287,6 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
             await close();
             await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
             await admin.end();
-            await rm(dir, { recursive: true, force: true });
         }
     },
     30_000,

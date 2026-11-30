@@ -1,5 +1,6 @@
 import { createModels, fauxProvider } from '@earendil-works/pi-ai';
-import { createAgentSessions } from './index';
+import { createDb } from '../db/client';
+import { createAgentSessions, PostgresStorage } from './index';
 
 const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
 const models = createModels();
@@ -10,8 +11,10 @@ faux.setResponses([
         return new Promise(() => {});
     },
 ]);
+const { sql } = createDb(process.argv[2]!);
+const storage = await PostgresStorage.open(sql);
 const sessions = await createAgentSessions({
-    dataDir: process.argv[2],
+    storage,
     models,
     actions: {
         async reply() {},

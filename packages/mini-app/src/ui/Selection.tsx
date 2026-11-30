@@ -1,9 +1,11 @@
-import { createSignal, For } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { DialogSheet } from './DialogSheet.tsx';
 
 export function Selection(props: {
     value: string;
     options: string[];
+    optionLabels?: Record<string, string>;
+    optionDescriptions?: Record<string, string>;
     optional?: boolean;
     disabled?: boolean;
     labelledBy?: string;
@@ -13,6 +15,10 @@ export function Selection(props: {
     onReset?: () => void;
 }) {
     const [open, setOpen] = createSignal(false);
+
+    function labelFor(option: string) {
+        return props.optionLabels?.[option] ?? option;
+    }
 
     function choose(value: string) {
         if (value === '' && props.onReset) {
@@ -36,7 +42,7 @@ export function Selection(props: {
                 aria-invalid={props.invalid ? 'true' : undefined}
                 onClick={() => setOpen(true)}
             >
-                {props.value || 'Not set'}
+                {props.value ? labelFor(props.value) : 'Not set'}
                 <span aria-hidden="true">⌄</span>
             </button>
             <DialogSheet open={open()} title="Choose an option" onClose={() => setOpen(false)}>
@@ -49,7 +55,12 @@ export function Selection(props: {
                     <For each={props.options}>
                         {(option) => (
                             <button type="button" onClick={() => choose(option)}>
-                                {option}
+                                <span class="selection-option-label">{labelFor(option)}</span>
+                                <Show when={props.optionDescriptions?.[option]}>
+                                    <span class="selection-option-description">
+                                        {props.optionDescriptions?.[option]}
+                                    </span>
+                                </Show>
                             </button>
                         )}
                     </For>

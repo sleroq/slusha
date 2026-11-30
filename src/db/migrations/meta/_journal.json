@@ -36,6 +36,41 @@
             "when": 1740000000004,
             "tag": "0004_send_blocked",
             "breakpoints": true
+        },
+        {
+            "idx": 5,
+            "version": "7",
+            "when": 1740000000005,
+            "tag": "0005_postgres_durable",
+            "breakpoints": true
+        },
+        {
+            "idx": 6,
+            "version": "7",
+            "when": 1740000000006,
+            "tag": "0006_events_history_search",
+            "breakpoints": true
+        },
+        {
+            "idx": 7,
+            "version": "7",
+            "when": 1740000000007,
+            "tag": "0007_reply_traces",
+            "breakpoints": true
+        },
+        {
+            "idx": 8,
+            "version": "7",
+            "when": 1740000000008,
+            "tag": "0008_reply_trace_message_key",
+            "breakpoints": true
+        },
+        {
+            "idx": 9,
+            "version": "7",
+            "when": 1740000000009,
+            "tag": "0009_event_reminder_id",
+            "breakpoints": true
         }
     ]
 }

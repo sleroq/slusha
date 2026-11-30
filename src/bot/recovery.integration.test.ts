@@ -1,17 +1,11 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-    createModels,
-    fauxAssistantMessage,
-    fauxProvider,
-    fauxToolCall,
-} from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { eq } from 'drizzle-orm';
 import postgres from 'postgres';
-import { createAgentSessions } from '../agent';
+import { fauxCodemodeCall } from '../agent/codemode-fixture';
+import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events, optOuts, usage } from '../db/schema';
 import { createBudgets } from './budget';
@@ -50,8 +44,7 @@ for (const scenario of cases) {
             await admin.unsafe(`CREATE SCHEMA ${schema}`);
             const url = new URL(databaseUrl);
             url.searchParams.set('options', `-c search_path=${schema}`);
-            const { db, close } = createDb(url.toString());
-            const dir = await mkdtemp(join(tmpdir(), 'slusha-pending-'));
+            const { db, sql, close } = createDb(url.toString());
             let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
             try {
                 await migrate(db, {
@@ -107,7 +100,7 @@ for (const scenario of cases) {
                     [
                         process.execPath,
                         join(import.meta.dir, 'pending-run-fixture.ts'),
-                        dir,
+                        url.toString(),
                         String(chatId),
                         '7',
                         String(original.id),
@@ -136,7 +129,7 @@ for (const scenario of cases) {
                 const replies: string[] = [];
                 faux.setResponses([
                     fauxAssistantMessage(
-                        [fauxToolCall('send_reply', { targetRef: 'm501', text: 'recovered' })],
+                        [fauxCodemodeCall('send_reply', { targetRef: 'm501', text: 'recovered' })],
                         { stopReason: 'toolUse' },
                     ),
                     fauxAssistantMessage('done'),
@@ -147,7 +140,7 @@ for (const scenario of cases) {
                 if (scenario.resume) expect(resumeRequest(pending, key)).toBe('501');
                 else expect(resumeRequest(pending, key)).toBeUndefined();
                 sessions = await createAgentSessions({
-                    dataDir: dir,
+                    storage: await PostgresStorage.open(sql),
                     models,
                     recoverOnStartup: (scope) => resumeRequest(pending, scope),
                     actions: {
@@ -216,7 +209,6 @@ for (const scenario of cases) {
                 await close();
                 await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
                 await admin.end();
-                await rm(dir, { recursive: true, force: true });
             }
         },
         30_000,
@@ -232,8 +224,7 @@ test.skipIf(!databaseUrl)(
         await admin.unsafe(`CREATE SCHEMA ${schema}`);
         const url = new URL(databaseUrl);
         url.searchParams.set('options', `-c search_path=${schema}`);
-        const { db, close } = createDb(url.toString());
-        const dir = await mkdtemp(join(tmpdir(), 'slusha-orphan-'));
+        const { db, sql, close } = createDb(url.toString());
         let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
         try {
             await migrate(db, {
@@ -279,7 +270,7 @@ test.skipIf(!databaseUrl)(
             const models = createModels();
             models.setProvider(faux.provider);
             sessions = await createAgentSessions({
-                dataDir: dir,
+                storage: await PostgresStorage.open(sql),
                 models,
                 actions: {
                     async reply() {},
@@ -314,7 +305,6 @@ test.skipIf(!databaseUrl)(
             await close();
             await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
             await admin.end();
-            await rm(dir, { recursive: true, force: true });
         }
     },
 );

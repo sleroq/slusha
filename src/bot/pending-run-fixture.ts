@@ -1,24 +1,25 @@
-import {
-    createModels,
-    fauxAssistantMessage,
-    fauxProvider,
-    fauxToolCall,
-} from '@earendil-works/pi-ai';
-import { createAgentSessions } from '../agent';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
+import { fauxCodemodeCall } from '../agent/codemode-fixture';
+import { createAgentSessions, PostgresStorage } from '../agent';
+import { createDb } from '../db/client';
 
-const [dataDir, chatId, topicId, eventId, updateId] = process.argv.slice(2);
+const [databaseUrl, chatId, topicId, eventId, updateId] = process.argv.slice(2);
 const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'test' }] });
 const models = createModels();
 models.setProvider(faux.provider);
 faux.setResponses([
-    fauxAssistantMessage([fauxToolCall('shell', { command: 'test' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxCodemodeCall('shell', { command: 'test' })], {
+        stopReason: 'toolUse',
+    }),
     () => {
         console.log('model-started');
         return new Promise(() => {});
     },
 ]);
+const { sql } = createDb(databaseUrl!);
+const storage = await PostgresStorage.open(sql);
 const sessions = await createAgentSessions({
-    dataDir,
+    storage,
     models,
     actions: {
         async reply() {},
@@ -31,7 +32,7 @@ const sessions = await createAgentSessions({
 await sessions.run(
     { chatId: Number(chatId), topicId: Number(topicId) },
     {
-        requestId: updateId,
+        requestId: updateId!,
         eventId: Number(eventId),
         generation: 0,
         model: 'test',

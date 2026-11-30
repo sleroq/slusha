@@ -80,7 +80,7 @@ select:focus-visible {
 .row-button:first-child {
     border-top: 0;
 }
-.row-button span {
+.row-button > span {
     flex: 1;
     font-size: 1.05rem;
 }
@@ -288,7 +288,8 @@ select:focus-visible {
     font-size: 1.5rem;
 }
 .selection-options {
-    display: grid;
+    display: flex;
+    flex-direction: column;
     overflow-x: hidden;
     overflow-y: auto;
     max-height: calc(80dvh - 4rem);
@@ -298,6 +299,10 @@ select:focus-visible {
     overflow-y: auto;
 }
 .selection-options button {
+    display: flex;
+    flex-shrink: 0;
+    align-items: baseline;
+    gap: 0.75rem;
     border: 0;
     border-top: 1px solid var(--app-separator-color);
     background: none;
@@ -305,6 +310,17 @@ select:focus-visible {
     text-align: left;
     min-height: 3.5rem;
     overflow-wrap: anywhere;
+}
+.selection-option-label {
+    min-width: 0;
+}
+.selection-option-description {
+    flex: none;
+    margin-inline-start: auto;
+    color: var(--tg-theme-hint-color, #4b5563);
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 @keyframes dialog-sheet-enter {
     from {

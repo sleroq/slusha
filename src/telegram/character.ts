@@ -6,6 +6,7 @@ import type { Db } from '../db/client';
 import { chats } from '../db/schema';
 import { t } from '../i18n';
 import type { Settings } from '../settings';
+import { createTelegramDelivery } from './delivery';
 
 export function callbackChatId(data: string | undefined) {
     const match = /^set (-?\d+) (?:default|\d+)$/.exec(data ?? '');
@@ -42,19 +43,23 @@ export function createCharacterHandler({
     settings?: Settings;
     adminIds: readonly number[];
 }) {
+    const delivery = createTelegramDelivery(db, api);
+
     async function localeFor(chatId: number, userId: number) {
         if (!settings) return 'en';
         return (await settings.resolve(chatId, userId)).locale;
     }
 
-    async function current(chatId: number, userId = 0) {
+    async function current(chatId: number, userId = 0, topicId = 0) {
         const locale = await localeFor(chatId, userId);
-        if (!characters) return api.sendMessage(chatId, t(locale, 'character-unavailable'));
+        const topicOptions = topicId ? { message_thread_id: topicId } : undefined;
+        if (!characters)
+            return delivery.send(chatId, t(locale, 'character-unavailable'), topicOptions);
         const selected = await characters.get(chatId);
-        return api.sendMessage(
+        return delivery.send(
             chatId,
             t(locale, 'character-current', { name: selected?.name.slice(0, 4000) ?? 'Слюша' }),
-            { reply_markup: keyboard(locale, chatId, selected?.id) },
+            { ...topicOptions, reply_markup: keyboard(locale, chatId, selected?.id) },
         );
     }
 
@@ -192,6 +197,8 @@ export function createCharacterHandler({
                 else if (!authorized) answer = t(locale, 'character-admin-only');
                 else {
                     const previous = await characters.get(chatId);
+                    const topicId = query.message?.message_thread_id ?? 0;
+                    const topicOptions = topicId ? { message_thread_id: topicId } : undefined;
                     if (value === 'default') {
                         await characters.clear(chatId);
                         const actions = keyboard(locale, chatId);
@@ -203,12 +210,12 @@ export function createCharacterHandler({
                                 `set ${chatId} ${previous.id}`,
                             );
                         answer = t(locale, 'character-default-selected');
-                        await api.sendMessage(
+                        await delivery.send(
                             chatId,
                             t(locale, 'character-user-restored-default', {
                                 user: query.from.first_name,
                             }),
-                            { reply_markup: actions },
+                            { ...topicOptions, reply_markup: actions },
                         );
                     } else {
                         const id = Number(value);
@@ -218,13 +225,16 @@ export function createCharacterHandler({
                                 0,
                                 200,
                             );
-                            await api.sendMessage(
+                            await delivery.send(
                                 chatId,
                                 t(locale, 'character-user-selected', {
                                     user: query.from.first_name,
                                     name: selected.name,
                                 }).slice(0, 4096),
-                                { reply_markup: keyboard(locale, chatId, selected.id) },
+                                {
+                                    ...topicOptions,
+                                    reply_markup: keyboard(locale, chatId, selected.id),
+                                },
                             );
                         }
                     }

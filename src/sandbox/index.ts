@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { eq } from 'drizzle-orm';
 import { Bash, InMemoryFs } from 'just-bash';
 import { z } from 'zod';
+import type { Db } from '../db/client';
+import { workspaces } from '../db/schema';
 
 export interface SandboxOptions {
-    rootDir: string;
+    db: Db;
 }
 
 export interface SandboxScope {
@@ -33,6 +34,8 @@ export class SandboxUnavailableError extends Error {
     }
 }
 
+export const agentFilePath = '/home/user/agent.md';
+const agentFileLimit = 8_000;
 const contentLimit = 25_000_000;
 const entryLimit = 10_000;
 const entrySchema = z.object({
@@ -45,17 +48,22 @@ const entrySchema = z.object({
 const snapshotSchema = z.array(entrySchema).max(entryLimit);
 type Entry = z.infer<typeof entrySchema>;
 
-// Instances in this process share a queue for each persisted workspace.
-const queues = new Map<string, Promise<unknown>>();
+// Instances sharing a database handle share a per-chat serialization queue.
+const queuesByDb = new WeakMap<Db, Map<number, Promise<unknown>>>();
 
-async function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const previous = queues.get(key) ?? Promise.resolve();
+async function serialized<T>(db: Db, chatId: number, work: () => Promise<T>): Promise<T> {
+    let queues = queuesByDb.get(db);
+    if (!queues) {
+        queues = new Map();
+        queuesByDb.set(db, queues);
+    }
+    const previous = queues.get(chatId) ?? Promise.resolve();
     const current = previous.catch(() => {}).then(work);
-    queues.set(key, current);
+    queues.set(chatId, current);
     try {
         return await current;
     } finally {
-        if (queues.get(key) === current) queues.delete(key);
+        if (queues.get(chatId) === current) queues.delete(chatId);
     }
 }
 
@@ -104,19 +112,18 @@ async function restore(fs: InMemoryFs, entries: Entry[]): Promise<void> {
     }
 }
 
-function workspacePath(root: string, scope: SandboxScope): string {
+function validateChatId(scope: SandboxScope): number {
     if (!Number.isSafeInteger(scope.chatId)) throw new Error('Invalid sandbox scope');
-    return resolve(root, `${scope.chatId}.json`);
+    return scope.chatId;
 }
 
-export function createSandbox(options: SandboxOptions) {
-    const root = resolve(options.rootDir);
+export function createSandbox({ db }: SandboxOptions) {
     let closed = false;
     const pending = new Set<Promise<unknown>>();
 
-    function run<T>(path: string, work: () => Promise<T>): Promise<T> {
+    function run<T>(chatId: number, work: () => Promise<T>): Promise<T> {
         if (closed) return Promise.reject(new SandboxUnavailableError('Sandbox is closed'));
-        const operation = serialized(path, work);
+        const operation = serialized(db, chatId, work);
         pending.add(operation);
         void operation.then(
             () => pending.delete(operation),
@@ -125,16 +132,35 @@ export function createSandbox(options: SandboxOptions) {
         return operation;
     }
 
+    async function loadSnapshot(chatId: number): Promise<Entry[] | undefined> {
+        const [stored] = await db
+            .select({ snapshot: workspaces.snapshot })
+            .from(workspaces)
+            .where(eq(workspaces.chatId, chatId));
+        if (!stored) return undefined;
+        return snapshotSchema.parse(JSON.parse(gunzipSync(stored.snapshot).toString('utf8')));
+    }
+
     return {
+        async readAgentFile(scope: SandboxScope): Promise<string | undefined> {
+            const chatId = validateChatId(scope);
+            return run(chatId, async () => {
+                const entries = await loadSnapshot(chatId);
+                const file = entries?.find((entry) => entry.path === agentFilePath);
+                if (file?.type !== 'file' || !file.content) return undefined;
+                const text = Buffer.from(file.content, 'base64').toString('utf8').trim();
+                return text.length > agentFileLimit
+                    ? `${text.slice(0, agentFileLimit)}\n[agent.md truncated]`
+                    : text || undefined;
+            });
+        },
         async recover(): Promise<void> {
             if (closed) throw new SandboxUnavailableError('Sandbox is closed');
-            await mkdir(root, { recursive: true });
         },
         async execute(request: ExecuteOptions): Promise<ExecuteResult> {
-            const path = workspacePath(root, request);
+            const chatId = validateChatId(request);
 
-            return run(path, async () => {
-                await mkdir(root, { recursive: true });
+            return run(chatId, async () => {
                 const fs = new InMemoryFs({}, { maxTotalBytes: contentLimit });
 
                 // Bootstrap both command sets before loading the workspace, so a full
@@ -146,18 +172,13 @@ export function createSandbox(options: SandboxOptions) {
                     executionLimits: { maxExecutionTimeMs: request.timeoutMs ?? 30_000 },
                 });
 
-                let stored: string | undefined;
-                try {
-                    stored = await readFile(path, 'utf8');
-                } catch (error) {
-                    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT'))
-                        throw error;
+                const entries = await loadSnapshot(chatId);
+                if (entries) await restore(fs, entries);
+                else {
+                    // Materialize bootstrap files before execution so snapshotting cannot
+                    // allocate their contents after a command fills the filesystem.
+                    await snapshot(fs);
                 }
-                if (stored !== undefined)
-                    await restore(fs, snapshotSchema.parse(JSON.parse(stored)));
-                // Materialize bootstrap files before execution so snapshotting cannot
-                // allocate their contents after a command fills the filesystem.
-                else await snapshot(fs);
 
                 let result: ExecuteResult;
                 try {
@@ -169,21 +190,25 @@ export function createSandbox(options: SandboxOptions) {
                     result = { stdout: '', stderr: `${error.message}\n`, exitCode: 1 };
                 }
 
-                const data = JSON.stringify(await snapshot(fs));
-                const temporary = resolve(dirname(path), `.${randomUUID()}.tmp`);
-                try {
-                    await writeFile(temporary, data, { flag: 'wx', mode: 0o600 });
-                    await rename(temporary, path);
-                } finally {
-                    await rm(temporary, { force: true });
-                }
+                const compressed = gzipSync(
+                    Buffer.from(JSON.stringify(await snapshot(fs)), 'utf8'),
+                );
+                await db
+                    .insert(workspaces)
+                    .values({ chatId, snapshot: compressed, updatedAt: new Date() })
+                    .onConflictDoUpdate({
+                        target: workspaces.chatId,
+                        set: { snapshot: compressed, updatedAt: new Date() },
+                    });
 
                 return result;
             });
         },
         async resetFiles(scope: SandboxScope): Promise<void> {
-            const path = workspacePath(root, scope);
-            await run(path, () => rm(path, { force: true }));
+            const chatId = validateChatId(scope);
+            await run(chatId, async () => {
+                await db.delete(workspaces).where(eq(workspaces.chatId, chatId));
+            });
         },
         async close(): Promise<void> {
             closed = true;

@@ -17,7 +17,9 @@ export const sections = [
         title: 'Model and generation',
         keys: [
             'ai.model',
+            'ai.reasoningLevel',
             'ai.characterNamesModel',
+            'ai.characterNamesReasoningLevel',
             'availableModels',
             'ai.imageAttachmentFallbackModel',
             'ai.temperature',
@@ -64,6 +66,11 @@ export const sections = [
         title: 'Language and behavior',
         keys: ['locale', 'hateMode', 'blacklistedReactions', 'nepons'],
     },
+    {
+        id: 'access',
+        title: 'Access',
+        keys: ['whitelistEnabled', 'allowedChatIds'],
+    },
 ] as const;
 
 export type SectionId = (typeof sections)[number]['id'];
@@ -79,7 +86,9 @@ export function titleFor(key: string) {
             'ai.prePrompt': 'System prompt',
             'ai.chatActionsToolDescription': 'Chat action guidance (not tool schema)',
             'ai.model': 'Model',
+            'ai.reasoningLevel': 'Reasoning level',
             'ai.characterNamesModel': 'Character name model',
+            'ai.characterNamesReasoningLevel': 'Character name reasoning level',
             'ai.imageAttachmentFallbackModel': 'Image fallback model',
             'ai.autoRerouteImageAttachments': 'Use image fallback automatically',
             availableModels: 'Available models',
@@ -92,6 +101,8 @@ export function titleFor(key: string) {
             hateMode: 'Hate mode',
             shellEnabled: 'Allow shell execution',
             javascriptEnabled: 'Allow JavaScript execution',
+            whitelistEnabled: 'Enable chat whitelist',
+            allowedChatIds: 'Allowed chat IDs (whitelist)',
         }),
     );
     const last = key.split('.').at(-1) ?? key;

@@ -6,10 +6,10 @@ RUN bun run build:web
 
 FROM oven/bun:1.4.4
 WORKDIR /app
-ENV NODE_ENV=production DATA_DIR=/app/data BACKUP_DIR=/app/backups
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client-17 \
+ENV NODE_ENV=production BACKUP_DIR=/app/backups
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/data /app/backups && chown bun:bun /app/data /app/backups
+    && mkdir -p /app/backups && chown bun:bun /app/backups
 COPY --from=builder --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=builder --chown=bun:bun /app/src ./src
 COPY --from=builder --chown=bun:bun /app/locales ./locales

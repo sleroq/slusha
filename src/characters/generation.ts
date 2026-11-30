@@ -1,6 +1,7 @@
-import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { AssistantMessage, Context, StreamOptions } from '@earendil-works/pi-ai';
 import type { Models } from '@earendil-works/pi-ai/models';
 import { z } from 'zod';
+import { modelReasoningLevels } from '../agent/models';
 import type { Budgets } from '../bot/budget';
 import type { Settings } from '../settings';
 import type { Character } from './index';
@@ -53,32 +54,35 @@ export function createNameGenerator({
     return async (character: Character, chatId: number, userId: number) => {
         if (!(await budgets.permits(chatId, userId))) throw new Error('Budget exhausted');
 
-        const modelId = (await settings.resolve(chatId, userId))['ai.characterNamesModel'];
-        const model = models.getModel('opencode-go', modelId);
+        const effective = await settings.resolve(chatId, userId);
+        const model = models.getModel('opencode-go', effective['ai.characterNamesModel']);
         if (!model) throw new Error('Character name model unavailable');
 
+        const context: Context = {
+            systemPrompt:
+                'Generate names used to address this character in Russian and English, including transliterations, diminutives and similar forms. Return only JSON: {"names":["name", ...]}. Return at most 40 names, each at most 256 characters.',
+            messages: [
+                {
+                    role: 'user',
+                    content: JSON.stringify({
+                        name: character.name,
+                        description: character.description,
+                    }),
+                    timestamp: Date.now(),
+                },
+            ],
+        };
+        const options = { maxTokens: 1000, cacheRetention: 'none' } satisfies StreamOptions;
+        const level = effective['ai.characterNamesReasoningLevel'];
         let result: AssistantMessage;
         try {
-            result = await models
-                .stream(
-                    model,
-                    {
-                        systemPrompt:
-                            'Generate names used to address this character in Russian and English, including transliterations, diminutives and similar forms. Return only JSON: {"names":["name", ...]}. Return at most 40 names, each at most 256 characters.',
-                        messages: [
-                            {
-                                role: 'user',
-                                content: JSON.stringify({
-                                    name: character.name,
-                                    description: character.description,
-                                }),
-                                timestamp: Date.now(),
-                            },
-                        ],
-                    },
-                    { maxTokens: 1000, cacheRetention: 'none' },
-                )
-                .result();
+            result =
+                level !== 'default' && modelReasoningLevels(model).includes(level)
+                    ? await models.completeSimple(model, context, {
+                          ...options,
+                          reasoning: level === 'off' ? undefined : level,
+                      })
+                    : await models.complete(model, context, options);
         } catch (error) {
             const failure = z.object({ usage: usageSchema }).safeParse(error);
             if (failure.success) await budgets.recordStandalone(chatId, userId, failure.data.usage);

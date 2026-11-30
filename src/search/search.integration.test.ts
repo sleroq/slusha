@@ -1,15 +1,13 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import {
-    createModels,
-    fauxAssistantMessage,
-    fauxProvider,
-    fauxToolCall,
-} from '@earendil-works/pi-ai';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
+import { MemoryStorage } from '@earendil-works/pi-durable';
+import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import { createAgentSessions, type AgentActions } from '../agent';
 import { createSearch } from './index';
+
+class ReopenableMemoryStorage extends MemoryStorage {
+    override async close() {}
+}
 
 test('optional web search delegates through the durable agent to Radius', async () => {
     const token = 'test-secret-token';
@@ -30,7 +28,7 @@ test('optional web search delegates through the durable agent to Radius', async 
         },
     });
 
-    const dir = await mkdtemp(join(tmpdir(), 'slusha-search-'));
+    const storage = new ReopenableMemoryStorage();
     const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
     const models = createModels();
     models.setProvider(faux.provider);
@@ -43,7 +41,7 @@ test('optional web search delegates through the durable agent to Radius', async 
     };
 
     const key = { chatId: 1, topicId: 0 };
-    let sessions = await createAgentSessions({ dataDir: dir, actions, models });
+    let sessions = await createAgentSessions({ storage, actions, models });
     async function run(id: string) {
         return sessions.run(key, {
             eventId: Number(id),
@@ -65,7 +63,7 @@ test('optional web search delegates through the durable agent to Radius', async 
         expect(requests).toEqual([]);
         await sessions.close();
         sessions = await createAgentSessions({
-            dataDir: dir,
+            storage,
             models,
             actions: { ...actions, search: createSearch(token, `${server.url}v1/search`) },
         });
@@ -76,7 +74,7 @@ test('optional web search delegates through the durable agent to Radius', async 
                 expect(serialized).toContain('web_search');
                 expect(serialized).toContain('query');
                 return fauxAssistantMessage(
-                    [fauxToolCall('web_search', { query: 'latest news' })],
+                    [fauxCodemodeCall('web_search', { query: 'latest news' })],
                     { stopReason: 'toolUse' },
                 );
             },
@@ -97,7 +95,7 @@ test('optional web search delegates through the durable agent to Radius', async 
         status = 403;
         body = JSON.stringify({ error: `terms_acceptance_required ${token}` });
         faux.setResponses([
-            fauxAssistantMessage([fauxToolCall('web_search', { query: 'again' })], {
+            fauxAssistantMessage([fauxCodemodeCall('web_search', { query: 'again' })], {
                 stopReason: 'toolUse',
             }),
             (context) => {
@@ -111,7 +109,7 @@ test('optional web search delegates through the durable agent to Radius', async 
         status = 200;
         body = JSON.stringify({ results: [{ title: 'Missing fields' }] });
         faux.setResponses([
-            fauxAssistantMessage([fauxToolCall('web_search', { query: 'invalid' })], {
+            fauxAssistantMessage([fauxCodemodeCall('web_search', { query: 'invalid' })], {
                 stopReason: 'toolUse',
             }),
             (context) => {
@@ -123,6 +121,5 @@ test('optional web search delegates through the durable agent to Radius', async 
     } finally {
         await sessions.close();
         await server.stop();
-        await rm(dir, { recursive: true, force: true });
     }
 });

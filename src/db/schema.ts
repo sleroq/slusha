@@ -1,7 +1,9 @@
+import { sql } from 'drizzle-orm';
 import {
     bigint,
     bigserial,
     boolean,
+    customType,
     date,
     index,
     jsonb,
@@ -10,6 +12,12 @@ import {
     text,
     timestamp,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+    dataType() {
+        return 'bytea';
+    },
+});
 
 export const users = pgTable('users', {
     id: bigint('id', { mode: 'number' }).primaryKey(),
@@ -38,6 +46,7 @@ export const events = pgTable(
     {
         id: bigserial('id', { mode: 'number' }).primaryKey(),
         updateId: bigint('update_id', { mode: 'number' }).unique(),
+        reminderId: text('reminder_id').unique(),
         chatId: bigint('chat_id', { mode: 'number' }).notNull(),
         topicId: bigint('topic_id', { mode: 'number' }).default(0).notNull(),
         messageId: bigint('message_id', { mode: 'number' }),
@@ -47,8 +56,25 @@ export const events = pgTable(
         occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
         optedOut: boolean('opted_out').default(false).notNull(),
         released: boolean('released').default(false).notNull(),
+        searchText: text('search_text').generatedAlwaysAs(
+            sql`btrim(coalesce(payload->>'text', '') || ' ' || coalesce(payload->>'caption', '') || ' ' || coalesce(payload->>'before', '') || ' ' || coalesce(payload->'message'->>'text', '') || ' ' || coalesce(payload->'message'->>'caption', '') || ' ' || coalesce(payload->'from'->>'first_name', '') || ' ' || coalesce(payload->'from'->>'username', '') || ' ' || coalesce(payload->'sender_chat'->>'title', '') || ' ' || coalesce(payload->'message'->'from'->>'first_name', '') || ' ' || coalesce(payload->'message'->'from'->>'username', '') || ' ' || coalesce(payload->'user'->>'first_name', '') || ' ' || coalesce(payload->'user'->>'username', ''))`,
+        ),
     },
-    (table) => [index('events_chat_topic_id_idx').on(table.chatId, table.topicId, table.id)],
+    (table) => [
+        index('events_chat_topic_id_idx').on(table.chatId, table.topicId, table.id),
+        index('events_chat_topic_message_idx').on(table.chatId, table.topicId, table.messageId),
+        index('events_chat_topic_occurred_idx').on(table.chatId, table.topicId, table.occurredAt),
+    ],
+);
+
+export const replyTraces = pgTable(
+    'reply_traces',
+    {
+        chatId: bigint('chat_id', { mode: 'number' }).notNull(),
+        messageId: bigint('message_id', { mode: 'number' }).notNull(),
+        traceId: text('trace_id').notNull(),
+    },
+    (table) => [primaryKey({ columns: [table.chatId, table.messageId] })],
 );
 
 export const conversations = pgTable(
@@ -121,3 +147,9 @@ export const chatMembers = pgTable(
     },
     (table) => [primaryKey({ columns: [table.chatId, table.userId] })],
 );
+
+export const workspaces = pgTable('workspaces', {
+    chatId: bigint('chat_id', { mode: 'number' }).primaryKey(),
+    snapshot: bytea('snapshot').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});

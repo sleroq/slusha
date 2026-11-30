@@ -1,18 +1,28 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     createModels,
     fauxProvider,
     fauxAssistantMessage,
     fauxText,
-    fauxToolCall,
+    getCurrentSystemPrompt,
+    type Message,
 } from '@earendil-works/pi-ai';
-import { createAgentSessions, type AgentActions } from './index';
+import { MemoryStorage } from '@earendil-works/pi-durable';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import postgres from 'postgres';
+import { createDb } from '../db/client';
+import { fauxCodemodeCall } from './codemode-fixture';
+import { createAgentSessions, PostgresStorage, type AgentActions } from './index';
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+class ReopenableMemoryStorage extends MemoryStorage {
+    override async close() {}
+}
 
 test('persists context, deduplicates submissions, switches models and delegates tools', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'slusha-agent-'));
+    const storage = new ReopenableMemoryStorage();
 
     const faux = fauxProvider({
         provider: 'opencode-go',
@@ -32,7 +42,7 @@ test('persists context, deduplicates submissions, switches models and delegates 
         },
     };
     const key = { chatId: -123, topicId: 7 };
-    let sessions = await createAgentSessions({ dataDir: dir, actions, models });
+    let sessions = await createAgentSessions({ storage, actions, models });
     try {
         await sessions.append(key, {
             id: 42,
@@ -43,13 +53,13 @@ test('persists context, deduplicates submissions, switches models and delegates 
         await sessions.append(key, { id: 42, generation: 0, text: 'duplicate' });
         expect(faux.state.callCount).toBe(0);
         await sessions.close();
-        sessions = await createAgentSessions({ dataDir: dir, actions, models });
+        sessions = await createAgentSessions({ storage, actions, models });
         expect(sessions.discovered).toEqual([key]);
         await sessions.close();
 
         const approved: (typeof key)[] = [];
         sessions = await createAgentSessions({
-            dataDir: dir,
+            storage,
             actions,
             models,
             recoverOnStartup: (found) => {
@@ -66,7 +76,7 @@ test('persists context, deduplicates submissions, switches models and delegates 
                 expect(JSON.stringify(context.messages)).toContain('YWJj');
                 expect(JSON.stringify(context.messages)).not.toContain('duplicate');
                 return fauxAssistantMessage(
-                    [fauxToolCall('send_reply', { targetRef: '42', text: 'hello' })],
+                    [fauxCodemodeCall('send_reply', { targetRef: '42', text: 'hello' })],
                     { stopReason: 'toolUse' },
                 );
             },
@@ -121,63 +131,81 @@ test('persists context, deduplicates submissions, switches models and delegates 
         });
     } finally {
         await sessions.close();
-        await rm(dir, { recursive: true, force: true });
     }
 });
 
-test.each([false, true])(
+test.skipIf(!databaseUrl).each([false, true])(
     'startup recovery %s controls an interrupted persisted run',
     async (allowed) => {
-        const dir = await mkdtemp(join(tmpdir(), 'slusha-recovery-'));
-        const child = Bun.spawn(
-            [process.execPath, new URL('./recovery-fixture.ts', import.meta.url).pathname, dir],
-            {
-                stdout: 'pipe',
-                stderr: 'pipe',
-            },
-        );
-        const reader = child.stdout.getReader();
-        const signal = await reader.read();
-        expect(new TextDecoder().decode(signal.value)).toContain('model-started');
-        child.kill('SIGKILL');
-        await child.exited;
-        reader.releaseLock();
-
-        const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
-        const models = createModels();
-        models.setProvider(faux.provider);
-        const replies: string[] = [];
-        const actions: AgentActions = {
-            async reply(_key, args) {
-                replies.push(args.text);
-            },
-            async react() {},
-            async shell() {
-                return 'ok';
-            },
-        };
-        const key = { chatId: -123, topicId: 7 };
-        if (allowed) {
-            faux.setResponses([
-                fauxAssistantMessage(
-                    [fauxToolCall('send_reply', { targetRef: 'm42', text: 'old reply' })],
-                    { stopReason: 'toolUse' },
-                ),
-                fauxAssistantMessage('done'),
-            ]);
-        } else {
-            faux.setResponses([fauxAssistantMessage('fresh answer')]);
-        }
-        const sessions = await createAgentSessions({
-            dataDir: dir,
-            actions,
-            models,
-            recoverOnStartup: () => {
-                if (allowed) return 'old';
-                return undefined;
-            },
-        });
+        if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
+        const schema = `agent_recovery_${crypto.randomUUID().replaceAll('-', '')}`;
+        const admin = postgres(databaseUrl, { max: 1, onnotice: () => {} });
+        await admin.unsafe(`CREATE SCHEMA ${schema}`);
+        const url = new URL(databaseUrl);
+        url.searchParams.set('options', `-c search_path=${schema}`);
+        const { db, sql, close } = createDb(url.toString());
+        let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
         try {
+            await migrate(db, {
+                migrationsFolder: join(import.meta.dir, '../db/migrations'),
+                migrationsSchema: schema,
+            });
+            const child = Bun.spawn(
+                [
+                    process.execPath,
+                    new URL('./recovery-fixture.ts', import.meta.url).pathname,
+                    url.toString(),
+                ],
+                {
+                    stdout: 'pipe',
+                    stderr: 'pipe',
+                },
+            );
+            const reader = child.stdout.getReader();
+            try {
+                const signal = await reader.read();
+                expect(new TextDecoder().decode(signal.value)).toContain('model-started');
+            } finally {
+                child.kill('SIGKILL');
+                await child.exited;
+                reader.releaseLock();
+            }
+
+            const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
+            const models = createModels();
+            models.setProvider(faux.provider);
+            const replies: string[] = [];
+            const actions: AgentActions = {
+                async reply(_key, args) {
+                    replies.push(args.text);
+                },
+                async react() {},
+                async shell() {
+                    return 'ok';
+                },
+            };
+            const key = { chatId: -123, topicId: 7 };
+            if (allowed) {
+                faux.setResponses([
+                    fauxAssistantMessage(
+                        [fauxCodemodeCall('send_reply', { targetRef: 'm42', text: 'old reply' })],
+                        { stopReason: 'toolUse' },
+                    ),
+                    fauxAssistantMessage('done'),
+                ]);
+            } else {
+                faux.setResponses([fauxAssistantMessage('fresh answer')]);
+            }
+            const storage = await PostgresStorage.open(sql);
+            sessions = await createAgentSessions({
+                storage,
+                actions,
+                models,
+                recoverOnStartup: () => {
+                    if (allowed) return 'old';
+                    return undefined;
+                },
+            });
             if (allowed) {
                 const old = await sessions.run(key, {
                     eventId: 1,
@@ -212,14 +240,16 @@ test.each([false, true])(
                 expect(faux.state.callCount).toBe(2);
             }
         } finally {
-            await sessions.close();
-            await rm(dir, { recursive: true, force: true });
+            await sessions?.close();
+            await close();
+            await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+            await admin.end();
         }
     },
 );
 
 test('behavior prompts are durable, append only on change, and reset with the session', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'slusha-prompts-'));
+    const storage = new ReopenableMemoryStorage();
     const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
     const models = createModels();
     models.setProvider(faux.provider);
@@ -231,22 +261,17 @@ test('behavior prompts are durable, append only on change, and reset with the se
         },
     };
     const key = { chatId: 1, topicId: 0 };
-    let sessions = await createAgentSessions({ dataDir: dir, actions, models });
-    const seen: string[][] = [];
+    let sessions = await createAgentSessions({ storage, actions, models });
+    const requests: Message[][] = [];
 
     async function run(id: string, instructions: string) {
         faux.setResponses([
-            (context) => {
-                seen.push(
-                    context.messages
-                        .filter((message) => message.role === 'system')
-                        .map((message) => message.sections?.['Behavioral instructions'] ?? '')
-                        .filter(Boolean),
-                );
+            ({ messages }) => {
+                requests.push([...messages]);
                 return fauxAssistantMessage('done');
             },
         ]);
-        await sessions.run(key, {
+        const result = await sessions.run(key, {
             eventId: Number(id),
             generation: 0,
             requestId: id,
@@ -254,33 +279,46 @@ test('behavior prompts are durable, append only on change, and reset with the se
             text: id,
             instructions,
         });
+        expect(result.settlement.status).toBe('done');
     }
     try {
         await run('1', 'first prompt');
-        await run('2', 'first prompt');
         await sessions.close();
-        sessions = await createAgentSessions({ dataDir: dir, actions, models });
+        sessions = await createAgentSessions({ storage, actions, models });
+        await run('2', 'first prompt');
         await run('3', 'second prompt');
         await run('3', 'different retry prompt');
         await run('4', 'first prompt');
 
         await sessions.reset(key);
         await run('5', 'first prompt');
-        expect(seen).toEqual([
-            ['first prompt'],
-            ['first prompt'],
-            ['first prompt', 'second prompt'],
-            ['first prompt', 'second prompt', 'first prompt'],
-            ['first prompt'],
-        ]);
+
+        expect(requests).toHaveLength(5);
+        const [initial, unchanged, changed, reverted, reset] = requests;
+        expect(getCurrentSystemPrompt(initial)).toContain('first prompt');
+        expect(getCurrentSystemPrompt(unchanged)).toBe(getCurrentSystemPrompt(initial));
+        expect(getCurrentSystemPrompt(changed)).toContain('second prompt');
+        expect(getCurrentSystemPrompt(changed)).not.toContain('first prompt');
+        expect(getCurrentSystemPrompt(reverted)).toBe(getCurrentSystemPrompt(initial));
+        expect(getCurrentSystemPrompt(reset)).toBe(getCurrentSystemPrompt(initial));
+
+        // Previously sent messages are an exact prefix; each change adds one system update.
+        for (const [previous, next, roles] of [
+            [initial, unchanged, ['assistant', 'user']],
+            [unchanged, changed, ['assistant', 'user', 'system']],
+            [changed, reverted, ['assistant', 'user', 'system']],
+        ] as const) {
+            expect(next.slice(0, previous.length)).toEqual(previous);
+            expect(next.slice(previous.length).map(({ role }) => role)).toEqual([...roles]);
+        }
+        expect(reset.map(({ role }) => role)).toEqual(initial.map(({ role }) => role));
     } finally {
         await sessions.close();
-        await rm(dir, { recursive: true, force: true });
     }
 });
 
-test('bounds large tool outputs and evicts idle SQLite sessions cleanly', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'slusha-bounds-'));
+test('bounds large tool outputs and isolates conversations and usage in shared Harness', async () => {
+    const storage = new MemoryStorage();
     const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'first' }] });
     const models = createModels();
     models.setProvider(faux.provider);
@@ -293,26 +331,26 @@ test('bounds large tool outputs and evicts idle SQLite sessions cleanly', async 
         },
     };
     const sessions = await createAgentSessions({
-        dataDir: dir,
+        storage,
         actions,
         models,
-        maxOpenSessions: 1,
-        idleTimeoutMs: 60_000,
     });
     const firstKey = { chatId: 1, topicId: 0 };
     const secondKey = { chatId: 2, topicId: 0 };
     let toolOutput = '';
     try {
         faux.setResponses([
-            fauxAssistantMessage([fauxToolCall('shell', { command: 'big' })], {
+            fauxAssistantMessage([fauxCodemodeCall('shell', { command: 'big' })], {
                 stopReason: 'toolUse',
             }),
             (context) => {
-                toolOutput = JSON.stringify(context.messages);
+                const result = context.messages.at(-1);
+                if (result?.role !== 'toolResult') throw new Error('Missing tool result');
+                toolOutput = JSON.stringify(result.content);
                 return fauxAssistantMessage('done');
             },
         ]);
-        await sessions.run(firstKey, {
+        const firstRun = await sessions.run(firstKey, {
             eventId: 1,
             generation: 0,
             requestId: 'big-1',
@@ -324,19 +362,27 @@ test('bounds large tool outputs and evicts idle SQLite sessions cleanly', async 
         expect(toolOutput).toContain('Exit code: 0');
         expect(toolOutput).toContain('truncated');
         expect(toolOutput.length).toBeLessThan(25_000);
-        expect(sessions.openCount).toBe(1);
 
-        faux.setResponses([fauxAssistantMessage('done')]);
-        await sessions.run(secondKey, {
+        let secondContext = '';
+        faux.setResponses([
+            (context) => {
+                secondContext = JSON.stringify(context.messages);
+                return fauxAssistantMessage('done');
+            },
+        ]);
+        const secondRun = await sessions.run(secondKey, {
             eventId: 2,
             generation: 0,
             requestId: 'chat-2',
             model: 'first',
             text: 'hello second chat',
         });
-        const deadline = Date.now() + 2000;
-        while (sessions.openCount > 1 && Date.now() < deadline) await Bun.sleep(10);
-        expect(sessions.openCount).toBe(1);
+        expect(secondContext).not.toContain('run big command');
+        expect(await sessions.usage(firstKey)).toEqual(firstRun.cumulativeUsage);
+        expect(await sessions.usage(secondKey)).toEqual(secondRun.cumulativeUsage);
+        expect(secondRun.cumulativeUsage.models['opencode-go/first']?.output).not.toBe(
+            firstRun.cumulativeUsage.models['opencode-go/first']?.output,
+        );
 
         let reopenedContext = '';
         faux.setResponses([
@@ -353,8 +399,8 @@ test('bounds large tool outputs and evicts idle SQLite sessions cleanly', async 
             text: 'still remember?',
         });
         expect(reopenedContext).toContain('run big command');
+        expect(reopenedContext).not.toContain('hello second chat');
     } finally {
         await sessions.close();
-        await rm(dir, { recursive: true, force: true });
     }
 });

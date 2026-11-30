@@ -1,9 +1,7 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createModels } from '@earendil-works/pi-ai';
 import { opencodeGoProvider } from '@earendil-works/pi-ai/providers/opencode-go';
+import { MemoryStorage } from '@earendil-works/pi-durable';
 import { z } from 'zod';
 import { createAgentSessions, type AgentActions, type AgentKey } from './index';
 
@@ -12,8 +10,12 @@ const modelId = process.env.LIVE_MODEL || 'minimax-m3';
 const judgeId = process.env.LIVE_JUDGE_MODEL || 'minimax-m3';
 const imageModelId = process.env.LIVE_IMAGE_MODEL || 'minimax-m3';
 
+class ReopenableMemoryStorage extends MemoryStorage {
+    override async close() {}
+}
+
 type Action =
-    | { kind: 'reply'; key: AgentKey; targetRef: string; text: string }
+    | { kind: 'reply'; key: AgentKey; targetRef?: string; text: string }
     | { kind: 'react'; key: AgentKey; targetRef: string; emoji: string };
 
 test.skipIf(!enabled)(
@@ -27,7 +29,7 @@ test.skipIf(!enabled)(
         const judgeModel = models.getModel('opencode-go', judgeId);
         if (!judgeModel)
             throw new Error(`LIVE_JUDGE_MODEL ${judgeId} is not in the pi-ai OpenCode Go catalog`);
-        const dir = await mkdtemp(join(tmpdir(), 'slusha-live-'));
+        const storage = new ReopenableMemoryStorage();
         const calls: Action[] = [];
         const actions: AgentActions = {
             async reply(key, input) {
@@ -44,7 +46,7 @@ test.skipIf(!enabled)(
         };
         const privateKey = { chatId: 42, topicId: 0 };
         const groupKey = { chatId: -100, topicId: 7 };
-        let sessions = await createAgentSessions({ dataDir: dir, actions });
+        let sessions = await createAgentSessions({ storage, actions });
         const evaluations: { fixture: string; context: string; response: string }[] = [];
         try {
             async function reply(
@@ -61,17 +63,14 @@ test.skipIf(!enabled)(
                     generation: 0,
                     requestId,
                     model: modelId,
-                    text,
+                    text: `${text} Прикрепи первый ответ к этому сообщению через функцию «Ответить».`,
                 });
                 expect(result.settlement.status).toBe('done');
                 const actual = calls.slice(start);
                 expect(actual.length).toBeGreaterThan(0);
-                for (const call of actual) {
-                    expect(call.key).toEqual(key);
-                    expect(call.targetRef).toBe(ref);
-                }
+                for (const call of actual) expect(call.key).toEqual(key);
                 const replies = actual.filter((call) => call.kind === 'reply');
-                expect(replies.length).toBeGreaterThan(0);
+                expect(replies[0]?.targetRef).toBe(ref);
                 const response = replies.map((call) => call.text).join('\n');
                 expect(response.trim().length).toBeGreaterThan(0);
                 evaluations.push({ fixture, context, response });
@@ -107,7 +106,7 @@ test.skipIf(!enabled)(
                 'Alice says her cat is named Персик.',
             );
             await sessions.close();
-            sessions = await createAgentSessions({ dataDir: dir, actions });
+            sessions = await createAgentSessions({ storage, actions });
             expect(sessions.discovered).toContainEqual(privateKey);
             await reply(
                 'memory after reopen',
@@ -191,7 +190,6 @@ test.skipIf(!enabled)(
             }
         } finally {
             await sessions.close();
-            await rm(dir, { recursive: true, force: true });
         }
     },
     240_000,
@@ -200,10 +198,10 @@ test.skipIf(!enabled)(
 test.skipIf(!enabled)(
     'live image-capable model receives an image and replies to its reference',
     async () => {
-        const dir = await mkdtemp(join(tmpdir(), 'slusha-live-image-'));
-        const replies: { targetRef: string; text: string }[] = [];
+        const storage = new ReopenableMemoryStorage();
+        const replies: { targetRef?: string; text: string }[] = [];
         const sessions = await createAgentSessions({
-            dataDir: dir,
+            storage,
             actions: {
                 async reply(_key, input) {
                     replies.push(input);
@@ -223,7 +221,7 @@ test.skipIf(!enabled)(
                     generation: 0,
                     requestId: 'image',
                     model: imageModelId,
-                    text: '[m301] Alice: Какой основной цвет этой картинки? Ответь коротко.',
+                    text: '[m301] Alice: Какой основной цвет этой картинки? Ответь коротко через функцию «Ответить» на это сообщение.',
                     images: [
                         {
                             mimeType: 'image/png',
@@ -237,8 +235,7 @@ test.skipIf(!enabled)(
                     `Image generation failed: ${JSON.stringify(result.settlement).replaceAll(process.env.OPENCODE_API_KEY || '', '[REDACTED]')}`,
                 );
             }
-            expect(replies.length).toBeGreaterThan(0);
-            expect(replies.every((reply) => reply.targetRef === 'm301')).toBe(true);
+            expect(replies[0]?.targetRef).toBe('m301');
             expect(
                 replies
                     .map((reply) => reply.text)
@@ -247,7 +244,6 @@ test.skipIf(!enabled)(
             ).toMatch(/красн|red/);
         } finally {
             await sessions.close();
-            await rm(dir, { recursive: true, force: true });
         }
     },
     120_000,

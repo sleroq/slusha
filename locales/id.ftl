@@ -40,6 +40,7 @@ character-user-selected = { $user } memilih { $name }.
 character-change-failed = Tidak dapat mengganti karakter.
 language-usage = Gunakan /language ru, en, uk, pt, hi, atau id.
 language-set = Bahasa: { $locale }
+shell-admin-only = Hanya admin Slusha yang dapat mengubah pengaturan shell.
 shell-usage = Gunakan /shell on atau /shell off.
 shell-set = Shell: { $mode }.
 hatemode-on = Hatemode aktif.
@@ -52,6 +53,7 @@ image-history-unsupported = Percakapan ini berisi gambar yang tidak didukung mod
 image-session-unsupported = Sesi ini berisi gambar yang tidak didukung model terpilih. Pilih model lain atau gunakan /forget.
 image-unavailable = Gambar ini tidak lagi tersedia atau melebihi batas 20 MB.
 reply-failed = Tidak dapat membuat balasan. Silakan coba lagi.
+reply-training-denied = OpenCode Go memblokir model ini karena model tersebut dilatih dengan data permintaan. Pilih model yang tidak ditandai sebagai pelatihan di pengaturan.
 help = Perintah:
     /start — sapaan dan pengaturan (di chat pribadi)
     /help — tampilkan bantuan ini
@@ -63,6 +65,6 @@ help = Perintah:
     Perintah admin:
     /language <ru|en|uk|pt|hi|id> — atur bahasa chat
     /hatemode — aktif/nonaktifkan hatemode
-    /shell <on|off> — aktif/nonaktifkan shell
+    /shell <on|off> — aktif/nonaktifkan shell (khusus admin Slusha)
     /forget — mulai konteks percakapan baru
     /lobotomy confirm — reset konteks dan hapus file workspace

@@ -14,7 +14,8 @@ const characterSchema = z
         scenario: z.string(),
         systemPrompt: z.string(),
         exampleDialogue: z.string(),
-        names: z.array(z.string().trim().min(1).max(256)).min(1).max(40).optional(),
+        postHistoryInstructions: z.string().optional(),
+        names: z.array(z.string().trim().min(1).max(256)).min(1).optional(),
     })
     .refine(
         (character) =>
@@ -25,6 +26,7 @@ const characterSchema = z
                 character.scenario,
                 character.systemPrompt,
                 character.exampleDialogue,
+                character.postHistoryInstructions ?? '',
             ].reduce((length, field) => length + field.length, 0) <= promptLimit,
         'Character exceeds prompt length limit',
     );
@@ -45,17 +47,42 @@ const searchSchema = z.object({
     }),
 });
 const cardSchema = z.object({
-    data: z.object({
-        name: z.string().min(1),
-        description: z.string().nullish(),
-        personality: z.union([z.string(), z.array(z.string())]).nullish(),
-        scenario: z.string().nullish(),
-        system_prompt: z.string().nullish(),
-        mes_example: z.string().nullish(),
-    }),
+    name: z.string().min(1),
+    description: z.string().nullish(),
+    personality: z.union([z.string(), z.array(z.string())]).nullish(),
+    scenario: z.string().nullish(),
+    system_prompt: z.string().nullish(),
+    mes_example: z.string().nullish(),
+});
+const cardResponseSchema = z.object({ data: cardSchema });
+const legacyCardSchema = cardSchema.extend({
+    id: z.number(),
+    post_history_instructions: z.string().nullish(),
 });
 
 export type Character = z.infer<typeof characterSchema>;
+
+function cardFields(card: z.infer<typeof cardSchema>) {
+    const personality = card.personality ?? '';
+    return {
+        name: card.name,
+        description: card.description ?? '',
+        personality: Array.isArray(personality) ? personality.join('\n') : personality,
+        scenario: card.scenario ?? '',
+        systemPrompt: card.system_prompt ?? '',
+        exampleDialogue: card.mes_example ?? '',
+    };
+}
+
+export function parseLegacyCharacter(payloadJson: string, namesJson: string): Character {
+    const card = legacyCardSchema.parse(JSON.parse(payloadJson));
+    return characterSchema.parse({
+        id: card.id,
+        ...cardFields(card),
+        postHistoryInstructions: card.post_history_instructions || undefined,
+        names: JSON.parse(namesJson),
+    });
+}
 
 export function characterInstructions(character: Character) {
     return [
@@ -65,6 +92,7 @@ export function characterInstructions(character: Character) {
         character.scenario,
         character.systemPrompt,
         character.exampleDialogue,
+        character.postHistoryInstructions,
     ]
         .filter(Boolean)
         .join('\n\n');
@@ -150,18 +178,8 @@ export function createCharacters({
             const url = new URL(
                 `https://api.chub.ai/api/v4/projects/${id}/repository/files/raw%252Ftavern_raw.json/raw?ref=main&response_type=blob`,
             );
-            const { data } = cardSchema.parse(await json(url));
-            let personality = data.personality ?? '';
-            if (Array.isArray(personality)) personality = personality.join('\n');
-            const character = characterSchema.parse({
-                id,
-                name: data.name,
-                description: data.description ?? '',
-                personality,
-                scenario: data.scenario ?? '',
-                systemPrompt: data.system_prompt ?? '',
-                exampleDialogue: data.mes_example ?? '',
-            });
+            const { data } = cardResponseSchema.parse(await json(url));
+            const character = characterSchema.parse({ id, ...cardFields(data) });
             character.names = z
                 .array(z.string().trim().min(1).max(256))
                 .min(1)

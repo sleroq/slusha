@@ -58,6 +58,7 @@ let
       cp -R node_modules src locales shared packages web package.json "$out/share/slusha/"
       makeWrapper ${bun}/bin/bun "$out/bin/slusha" \
         --chdir "$out/share/slusha" \
+        --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]} \
         --add-flags "--no-install src/main.ts"
     '';
     meta.mainProgram = "slusha";

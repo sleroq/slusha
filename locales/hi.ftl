@@ -40,6 +40,7 @@ character-user-selected = { $user } ने { $name } को चुना।
 character-change-failed = कैरेक्टर नहीं बदला जा सका।
 language-usage = /language ru, en, uk, pt, hi, या id उपयोग करें।
 language-set = भाषा: { $locale }
+shell-admin-only = केवल Slusha एडमिन shell सेटिंग बदल सकते हैं।
 shell-usage = /shell on या /shell off उपयोग करें।
 shell-set = Shell: { $mode }।
 hatemode-on = हेटमोड चालू है।
@@ -52,6 +53,7 @@ image-history-unsupported = इस चैट में ऐसी छविया
 image-session-unsupported = इस सेशन में ऐसी छवियां हैं जिन्हें चुना गया मॉडल नहीं पढ़ सकता। दूसरा मॉडल चुनें या /forget उपयोग करें।
 image-unavailable = यह छवि अब उपलब्ध नहीं है या 20 MB सीमा से अधिक है।
 reply-failed = उत्तर नहीं बन सका। कृपया फिर से प्रयास करें।
+reply-training-denied = OpenCode Go ने इस मॉडल को ब्लॉक किया क्योंकि यह अनुरोध डेटा पर प्रशिक्षण करता है। सेटिंग में ऐसा मॉडल चुनें जिस पर प्रशिक्षण का चिह्न न हो।
 help = कमांड:
     /start — अभिवादन और सेटिंग्स (निजी चैट में)
     /help — यह सहायता दिखाएं
@@ -63,6 +65,6 @@ help = कमांड:
     एडमिन कमांड:
     /language <ru|en|uk|pt|hi|id> — चैट की भाषा
     /hatemode — हेटमोड टॉगल करें
-    /shell <on|off> — shell टॉगल करें
+    /shell <on|off> — shell टॉगल करें (केवल Slusha एडमिन)
     /forget — नया संवाद संदर्भ शुरू करें
     /lobotomy confirm — संदर्भ रीसेट करें और कार्यक्षेत्र फ़ाइलें हटाएं

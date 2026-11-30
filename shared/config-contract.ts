@@ -3,6 +3,18 @@ import { CONFIG_CONTRACT_VERSION } from './config-contract-version.ts';
 
 const configScopeSchema = z.enum(['personal', 'private', 'group', 'global']);
 
+export const modelKeys = ['ai.model', 'ai.characterNamesModel'] as const;
+export type ModelKey = (typeof modelKeys)[number];
+
+const reasoningKeys = ['ai.reasoningLevel', 'ai.characterNamesReasoningLevel'] as const;
+export type ReasoningKey = (typeof reasoningKeys)[number];
+
+export const adminOnlySettingKeys = [...modelKeys, ...reasoningKeys, 'shellEnabled'] as const;
+
+export function isAdminOnlySetting(key: string) {
+    return adminOnlySettingKeys.some((settingKey) => settingKey === key);
+}
+
 const matcherSchema = z.union([
     z.string(),
     z.strictObject({
@@ -65,6 +77,9 @@ const configFieldSchema = z.discriminatedUnion('kind', [
         ...configFieldBase,
         kind: z.literal('select'),
         options: z.array(z.string()),
+        optionsByModel: z.optional(z.record(z.string(), z.array(z.string()))),
+        optionLabels: z.optional(z.record(z.string(), z.string())),
+        optionDescriptions: z.optional(z.record(z.string(), z.string())),
         optional: z.optional(z.boolean()),
         value: z.union([z.string(), z.null()]),
     }),
@@ -97,6 +112,7 @@ export const configResponseSchema = z.strictObject({
             id: z.number(),
             title: z.string(),
             type: z.enum(['private', 'group']),
+            membership: z.enum(['member', 'not-member', 'unverified']),
         }),
     ),
     isAdmin: z.boolean(),

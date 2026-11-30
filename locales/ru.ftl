@@ -40,6 +40,7 @@ character-user-selected = { $user } выбрал(а) { $name }.
 character-change-failed = Не удалось сменить персонажа.
 language-usage = Используйте /language ru, en, uk, pt, hi или id.
 language-set = Язык: { $locale }
+shell-admin-only = Менять настройки shell могут только администраторы Слюши.
 shell-usage = Используйте /shell on или /shell off.
 shell-set = Shell: { $mode }.
 hatemode-on = Хейтмод включён.
@@ -52,6 +53,12 @@ image-history-unsupported = В истории есть изображения, �
 image-session-unsupported = В этой сессии есть изображения, которые выбранная модель не поддерживает. Выберите другую модель или используйте /forget.
 image-unavailable = Изображение больше недоступно или превышает лимит 20 МБ.
 reply-failed = Не удалось сгенерировать ответ. Попробуйте ещё раз.
+reply-training-denied = OpenCode Go заблокировал эту модель, потому что она обучается на данных запросов. Выберите в настройках модель без отметки об обучении.
+trace-usage = Отправьте /trace в ответ на одно из моих сообщений.
+trace-missing = Для этого ответа трассировка не записана.
+trace-unavailable = Ссылка на Langfuse сейчас недоступна.
+trace-pending = Жду, пока трассировка появится в Langfuse…
+trace-timeout = Трассировка ещё не появилась в Langfuse. Попробуйте /trace позже.
 help = Команды:
     /start — приветствие и настройки (в личном чате)
     /help — показать эту справку
@@ -63,6 +70,6 @@ help = Команды:
     Для администраторов:
     /language <ru|en|uk|pt|hi|id> — язык чата
     /hatemode — переключить хейтмод
-    /shell <on|off> — включить или выключить shell
+    /shell <on|off> — включить или выключить shell (только для администраторов Слюши)
     /forget — начать контекст разговора с чистого листа
     /lobotomy confirm — сбросить контекст и удалить файлы чата
