@@ -67,7 +67,7 @@ test('persists context, deduplicates submissions, switches models and delegates 
                 return 'one';
             },
         });
-        expect(approved).toEqual([key]);
+        expect(approved).toEqual([]);
         faux.setResponses([
             (context, _options, _state, model) => {
                 expect(model.id).toBe('first');
@@ -194,14 +194,16 @@ test.skipIf(!databaseUrl).each([false, true])(
                     fauxAssistantMessage('done'),
                 ]);
             } else {
-                faux.setResponses([fauxAssistantMessage('fresh answer')]);
+                faux.setResponses([fauxAssistantMessage([])]);
             }
             const storage = await PostgresStorage.open(sql);
             sessions = await createAgentSessions({
                 storage,
                 actions,
                 models,
-                recoverOnStartup: () => {
+                recoverOnStartup: async (_key, hasVisibleEvent) => {
+                    expect(await hasVisibleEvent([1])).toBe(true);
+                    expect(await hasVisibleEvent([2])).toBe(false);
                     if (allowed) return 'old';
                     return undefined;
                 },
@@ -216,7 +218,7 @@ test.skipIf(!databaseUrl).each([false, true])(
                 });
                 expect(old.settlement.status).toBe('done');
                 expect(replies).toEqual(['old reply']);
-                expect(faux.state.callCount).toBe(2);
+                expect(faux.state.callCount).toBe(1);
             } else {
                 const fresh = await sessions.run(key, {
                     eventId: 1,
@@ -228,7 +230,7 @@ test.skipIf(!databaseUrl).each([false, true])(
                 expect(fresh.settlement.status).toBe('done');
                 expect(replies).toEqual([]);
                 expect(faux.state.callCount).toBe(1);
-                faux.setResponses([fauxAssistantMessage('retried answer')]);
+                faux.setResponses([fauxAssistantMessage([])]);
                 const old = await sessions.run(key, {
                     eventId: 1,
                     generation: 0,
@@ -268,7 +270,7 @@ test('behavior prompts are durable, append only on change, and reset with the se
         faux.setResponses([
             ({ messages }) => {
                 requests.push([...messages]);
-                return fauxAssistantMessage('done');
+                return fauxAssistantMessage([]);
             },
         ]);
         const result = await sessions.run(key, {

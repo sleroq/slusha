@@ -181,6 +181,7 @@ const reminderHandler = Promise.withResolvers<ReminderActions['fire']>();
 const sessions = await createAgentSessions({
     storage,
     models,
+    skills: settings.skills,
     readAgentFile: (key) => sandbox.readAgentFile(key),
     actions: {
         ...actions,
@@ -243,6 +244,7 @@ const server = Bun.serve({
         const url = new URL(request.url);
         if (url.pathname === '/healthz') {
             if (!ingestion.isHealthy()) return new Response('unhealthy: polling', { status: 503 });
+            if (!sessions.isHealthy()) return new Response('unhealthy: sessions', { status: 503 });
             try {
                 await sql`SELECT 1`;
                 return new Response('ok');

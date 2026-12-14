@@ -6,9 +6,11 @@ import {
     defineTool,
     section,
     type ConversationId,
+    type TaskId,
 } from '@earendil-works/pi-durable';
 import { obj, str } from '@earendil-works/pi-schema';
 import { z } from 'zod';
+import { isBusinessChatId } from '../bot/business';
 import type { AgentKey } from './index';
 
 export type ReminderSource = { eventId: number; userId: number; sourceRef?: string; dm?: boolean };
@@ -37,7 +39,7 @@ const ReminderQueue = defineDoc<{ conversationId?: ConversationId }>({
 });
 
 const PendingReminders = defineDoc<{
-    reminders: Record<string, { text: string; dueAt: number; started: boolean }>;
+    reminders: Record<string, { text: string; dueAt: number; started: boolean; taskId?: TaskId }>;
 }>({
     kind: 'slusha.pending-reminders',
     version: 1,
@@ -65,6 +67,7 @@ export function createReminderExtension(
     actions: ReminderActions,
     resolveKey: (id: ConversationId) => AgentKey,
     ensureConversationId: (key: AgentKey) => Promise<ConversationId>,
+    abortTask?: (taskId: TaskId) => Promise<unknown>,
 ) {
     const FireReminder = defineTask<
         Reminder & { chatConversationId: ConversationId },
@@ -79,6 +82,7 @@ export function createReminderExtension(
                 runtime.sleepUntil(task.input.dueAt, { phase: 'fire' }, context),
             fire: async (task, runtime, context) => {
                 const { chatConversationId, ...reminder } = task.input;
+                let claimed = false;
                 // Claim inside the chat lane, so a cancellation ahead of this turn wins.
                 async function claim() {
                     runtime.signal.throwIfAborted();
@@ -91,6 +95,7 @@ export function createReminderExtension(
                             found = true;
                         }
                     }, context);
+                    claimed = found;
                     return found;
                 }
 
@@ -100,6 +105,7 @@ export function createReminderExtension(
                 } catch (error) {
                     runtime.signal.throwIfAborted();
                     runtime.report(error);
+                    if (!claimed) throw error;
                     failure = 'Could not process the reminder turn';
                 }
                 await runtime.commit(async (tx) => {
@@ -130,10 +136,14 @@ export function createReminderExtension(
         name: 'slusha-reminders',
         tasks: [FireReminder],
         sections: [
-            section('reminders', ({ agent }) => {
-                const groupReminder = agent.callable.some((tool) => tool.name === 'send_dm')
-                    ? ' Group reminders are delivered privately to the requester. Make group task text self-contained without group message references and confirm successful scheduling using tools.send_dm, not a group reply.'
-                    : '';
+            section('reminders', ({ agent, conversationId }) => {
+                const { chatId } = resolveKey(conversationId);
+                const groupReminder =
+                    chatId < 0 &&
+                    !isBusinessChatId(chatId) &&
+                    agent.callable.some((tool) => tool.name === 'send_dm')
+                        ? ' Group reminders are delivered privately to the requester. Make group task text self-contained without group message references and confirm successful scheduling using tools.send_dm({ text }), not a group reply.'
+                        : '';
                 return `Use schedule_reminder only when the user explicitly asks you to do something later.${groupReminder} Use list_reminders and cancel_reminder to manage reminders in private chats. A current input starting with “Scheduled reminder triggered (not a new Telegram message).” means a saved task is due now. Act on its task text now, not when it was originally scheduled. For a simple reminder, send the user the reminder with tools.send_reply using the supplied original message reference, or without a ref if none is supplied. For an actionable task, use the available tools as appropriate and tell the user the result. Do not schedule the same reminder again, ask the user to repeat it, or treat past reminder inputs in history as new triggers.`;
             }),
         ],
@@ -160,7 +170,13 @@ export function createReminderExtension(
 
                     const id = `r${source.eventId}`;
                     const text = args.text.trim();
-                    const dueAt = Date.parse(dateTime.parse(args.dueAt));
+                    const parsedDate = dateTime.safeParse(args.dueAt);
+                    if (!parsedDate.success) {
+                        throw new Error(
+                            'dueAt must be an ISO 8601 timestamp with a UTC offset, e.g. 2027-03-15T09:00:00+03:00',
+                        );
+                    }
+                    const dueAt = Date.parse(parsedDate.data);
                     const destination = source.dm ? { chatId: source.userId, topicId: 0 } : key;
                     const chatConversationId = source.dm
                         ? await ensureConversationId(destination)
@@ -181,7 +197,7 @@ export function createReminderExtension(
                             await tx.createConversation({ ownership: { kind: 'ownerless' } })
                         ).id;
                         const pending = await tx.doc(PendingReminders, chatConversationId);
-                        await tx.createTask(
+                        const task = await tx.createTask(
                             FireReminder,
                             {
                                 ...destination,
@@ -201,7 +217,7 @@ export function createReminderExtension(
                             },
                         );
 
-                        pending.reminders[id] = { text, dueAt, started: false };
+                        pending.reminders[id] = { text, dueAt, started: false, taskId: task };
                         receipt.dueAt = dueAt;
                         return output(
                             `Scheduled reminder ${id} for ${new Date(dueAt).toISOString()}.`,
@@ -216,11 +232,21 @@ export function createReminderExtension(
                 parameters: obj({}),
                 replay: 'safe',
                 execute: async (_args, api, context) => {
-                    const source = await actions.source(resolveKey(api.conversationId));
-                    if (!source)
-                        throw new Error(
-                            'Start a private chat with the bot before asking for a group reminder',
+                    const key = resolveKey(api.conversationId);
+                    const source = await actions.source(key);
+                    if (!source) {
+                        if (key.chatId < 0) {
+                            throw new Error(
+                                'Start a private chat with the bot before asking for a group reminder',
+                            );
+                        }
+                        return output(
+                            JSON.stringify({
+                                now: new Date(api.now()).toISOString(),
+                                reminders: [],
+                            }),
                         );
+                    }
                     if (source.dm)
                         return output(
                             JSON.stringify({
@@ -253,14 +279,19 @@ export function createReminderExtension(
                     if (!source || source.dm)
                         throw new Error('Reminders are only available in private Telegram chats');
                     if (!reminderId.test(id)) throw new Error('Invalid reminder ID');
-                    return api.commit(async (tx) => {
+                    let canceledTaskId: TaskId | undefined;
+                    const message = await api.commit(async (tx) => {
                         const doc = await tx.doc(PendingReminders, api.conversationId);
                         const pending = doc.reminders[id];
-                        if (!pending || pending.started)
-                            return output(`No pending reminder ${id}.`);
+                        if (!pending || pending.started) return `No pending reminder ${id}.`;
+                        canceledTaskId = pending.taskId;
                         delete doc.reminders[id];
-                        return output(`Canceled reminder ${id}.`);
+                        return `Canceled reminder ${id}.`;
                     }, context);
+                    if (canceledTaskId !== undefined && abortTask) {
+                        await abortTask(canceledTaskId).catch(() => {});
+                    }
+                    return output(message);
                 },
             }),
         ].map((tool) => ({ ...tool, callers: ['tools'] })),
