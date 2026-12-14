@@ -1,33 +1,55 @@
-import { z } from 'zod';
+import { McpClient, StreamableHttpTransport, toLlmContent } from '@earendil-works/pi-mcp';
 
-const responseSchema = z.object({
-    results: z.array(z.object({ title: z.string(), url: z.string(), text: z.string() })),
-    provider: z.object({ attribution: z.string().optional() }).optional(),
-});
+const endpoints = {
+    parallel: 'https://mcp.parallel.ai/mcp?tools=web_search',
+    exa: 'https://mcp.exa.ai/mcp?tools=web_search_exa',
+};
 
-export function createSearch(token: string, url = 'https://radius.pi.dev/v1/search') {
-    return async (input: { query: string }, signal?: AbortSignal) => {
-        let response: Response;
-        try {
-            response = await fetch(url, {
-                method: 'POST',
-                headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-                body: JSON.stringify(input),
-                signal,
-            });
-        } catch {
-            throw new Error('Radius search request failed');
-        }
-        if (!response.ok) throw new Error(`Radius search failed (HTTP ${response.status})`);
-        const body = await response.json().catch(() => undefined);
-        const parsed = responseSchema.safeParse(body);
-        if (!parsed.success) throw new Error('Invalid Radius search response');
-        const { results, provider } = parsed.data;
-        return [
-            ...results.map((result) => `${result.title}\n${result.url}\n${result.text}`),
-            ...(provider?.attribution ? [provider.attribution] : []),
-        ]
+async function search(
+    url: string,
+    tool: 'web_search' | 'web_search_exa',
+    query: string,
+    signal?: AbortSignal,
+) {
+    signal?.throwIfAborted();
+    const client = new McpClient({ name: 'slusha', version: '1.0.0', requestTimeoutMs: 15_000 });
+    function close() {
+        void client.close();
+    }
+    signal?.addEventListener('abort', close, { once: true });
+    try {
+        await client.connect(new StreamableHttpTransport({ url, openGetStream: false }));
+        const args =
+            tool === 'web_search'
+                ? { objective: query, search_queries: [query] }
+                : { objective: query, query };
+        const result = await client.callTool(tool, args, { signal });
+        if (result.isError) throw new Error('Search tool failed');
+        const text = toLlmContent(result)
+            .filter((block) => block.type === 'text')
+            .map((block) => block.text)
             .join('\n\n')
-            .replaceAll(token, '[redacted]');
+            .trim();
+        if (!text) throw new Error('Empty search response');
+        return text;
+    } finally {
+        signal?.removeEventListener('abort', close);
+        await client.close();
+    }
+}
+
+export function createSearch(urls = endpoints) {
+    return async ({ query }: { query: string }, signal?: AbortSignal) => {
+        try {
+            return await search(urls.parallel, 'web_search', query, signal);
+        } catch {
+            signal?.throwIfAborted();
+        }
+        try {
+            return await search(urls.exa, 'web_search_exa', query, signal);
+        } catch {
+            signal?.throwIfAborted();
+            throw new Error('Web search unavailable: Parallel and Exa both failed');
+        }
     };
 }

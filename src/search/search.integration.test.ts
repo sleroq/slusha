@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { MemoryStorage } from '@earendil-works/pi-durable';
+import type { CallToolResult, InitializeResult } from '@earendil-works/pi-mcp';
 import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import { createAgentSessions, type AgentActions } from '../agent';
 import { createSearch } from './index';
@@ -9,22 +10,35 @@ class ReopenableMemoryStorage extends MemoryStorage {
     override async close() {}
 }
 
-test('optional web search delegates through the durable agent to Radius', async () => {
-    const token = 'test-secret-token';
-    const requests: { authorization: string | null; body: unknown }[] = [];
-    let status = 200;
-    let body = JSON.stringify({
-        results: [{ title: 'Example', url: 'https://example.com', text: 'A result' }],
-        provider: { attribution: 'Search by Example' },
-    });
+test('durable web search uses keyless Parallel and falls back to Exa', async () => {
+    const requests: unknown[] = [];
     const server = Bun.serve({
         port: 0,
         async fetch(request) {
-            requests.push({
-                authorization: request.headers.get('authorization'),
-                body: await request.json(),
-            });
-            return new Response(body, { status, headers: { 'content-type': 'application/json' } });
+            const { id, method, params } = await request.json();
+            function reply(result: InitializeResult | CallToolResult) {
+                return Response.json({ jsonrpc: '2.0', id, result });
+            }
+            if (method === 'initialize') {
+                return reply({
+                    protocolVersion: params.protocolVersion,
+                    capabilities: { tools: {} },
+                    serverInfo: { name: 'test', version: '1' },
+                });
+            }
+            if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+            const path = new URL(request.url).pathname;
+            requests.push({ path, authorization: request.headers.get('authorization'), ...params });
+            if (params.arguments.objective === 'invalid') {
+                return reply({
+                    isError: true,
+                    content: [{ type: 'text', text: 'internal error' }],
+                });
+            }
+            if (path === '/parallel' && params.arguments.objective === 'again') {
+                return new Response(null, { status: 429 });
+            }
+            return reply({ content: [{ type: 'text', text: path + ' https://example.com' }] });
         },
     });
 
@@ -56,7 +70,7 @@ test('optional web search delegates through the durable agent to Radius', async 
         faux.setResponses([
             (context) => {
                 expect(JSON.stringify(context)).not.toContain('web_search');
-                return fauxAssistantMessage('done');
+                return fauxAssistantMessage([]);
             },
         ]);
         await run('1');
@@ -65,7 +79,13 @@ test('optional web search delegates through the durable agent to Radius', async 
         sessions = await createAgentSessions({
             storage,
             models,
-            actions: { ...actions, search: createSearch(token, `${server.url}v1/search`) },
+            actions: {
+                ...actions,
+                search: createSearch({
+                    parallel: `${server.url}parallel`,
+                    exa: `${server.url}exa`,
+                }),
+            },
         });
         expect(requests).toEqual([]);
         faux.setResponses([
@@ -80,41 +100,45 @@ test('optional web search delegates through the durable agent to Radius', async 
             },
             (context) => {
                 const serialized = JSON.stringify(context);
-                expect(serialized).toContain('Example');
-                expect(serialized).toContain('https://example.com');
-                expect(serialized).toContain('A result');
-                expect(serialized).toContain('Search by Example');
-                expect(serialized).not.toContain(token);
-                return fauxAssistantMessage('done');
+                expect(serialized).toContain('/parallel https://example.com');
+                return fauxAssistantMessage([]);
             },
         ]);
         expect((await run('2')).settlement.status).toBe('done');
         expect(requests).toEqual([
-            { authorization: `Bearer ${token}`, body: { query: 'latest news' } },
+            {
+                path: '/parallel',
+                authorization: null,
+                name: 'web_search',
+                arguments: { objective: 'latest news', search_queries: ['latest news'] },
+            },
         ]);
-        status = 403;
-        body = JSON.stringify({ error: `terms_acceptance_required ${token}` });
         faux.setResponses([
             fauxAssistantMessage([fauxCodemodeCall('web_search', { query: 'again' })], {
                 stopReason: 'toolUse',
             }),
             (context) => {
                 const serialized = JSON.stringify(context);
-                expect(serialized).toContain('HTTP 403');
-                expect(serialized).not.toContain(token);
-                return fauxAssistantMessage('done');
+                expect(serialized).toContain('/exa https://example.com');
+                return fauxAssistantMessage([]);
             },
         ]);
         expect((await run('3')).settlement.status).toBe('done');
-        status = 200;
-        body = JSON.stringify({ results: [{ title: 'Missing fields' }] });
+        expect(requests).toHaveLength(3);
+        expect(requests.at(-1)).toEqual({
+            path: '/exa',
+            authorization: null,
+            name: 'web_search_exa',
+            arguments: { objective: 'again', query: 'again' },
+        });
         faux.setResponses([
             fauxAssistantMessage([fauxCodemodeCall('web_search', { query: 'invalid' })], {
                 stopReason: 'toolUse',
             }),
             (context) => {
-                expect(JSON.stringify(context)).toContain('Invalid Radius search response');
-                return fauxAssistantMessage('done');
+                expect(JSON.stringify(context)).toContain('Parallel and Exa both failed');
+                expect(JSON.stringify(context)).not.toContain('internal error');
+                return fauxAssistantMessage([]);
             },
         ]);
         expect((await run('4')).settlement.status).toBe('done');

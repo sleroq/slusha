@@ -161,7 +161,7 @@ const sessions = await createAgentSessions({
     readAgentFile: (key) => sandbox.readAgentFile(key),
     actions: {
         ...actions,
-        search: process.env.RADIUS_TOKEN ? createSearch(process.env.RADIUS_TOKEN) : undefined,
+        search: createSearch(),
     },
     reminders: {
         source: (key) => reminderSource(db, settings, key),
