@@ -11,6 +11,13 @@ export class PermanentTelegramError extends Error {
     }
 }
 
+export function telegramThreadOptions(topicId: number, isTopicMessage: boolean) {
+    if (!topicId) return {};
+    return isTopicMessage
+        ? { message_thread_id: topicId }
+        : { reply_parameters: { message_id: topicId } };
+}
+
 const maxMessageLength = 4096;
 
 function splitText(text: string): string[] {
@@ -34,13 +41,44 @@ function splitText(text: string): string[] {
     return chunks;
 }
 
+function lostStickerRights(error: GrammyError) {
+    const description = error.description.toLowerCase();
+    return (
+        error.error_code === 400 &&
+        (description.includes('not enough rights to send stickers') ||
+            description.includes('have no rights to send a sticker') ||
+            description.includes("can't send stickers") ||
+            description.includes('chat_send_stickers_forbidden'))
+    );
+}
+
+function invalidStickerFile(error: GrammyError) {
+    const description = error.description.toLowerCase();
+    return (
+        error.error_code === 400 &&
+        (description.includes('wrong file identifier') ||
+            description.includes('wrong remote file id'))
+    );
+}
+
 function lostRights(error: GrammyError) {
     const description = error.description.toLowerCase();
     return (
         error.error_code === 403 ||
         (error.error_code === 400 &&
             (description.includes('not enough rights to send text messages') ||
-                description.includes('have no rights to send a message')))
+                description.includes('have no rights to send a message') ||
+                description.includes('chat_write_forbidden') ||
+                description.includes('chat_restricted') ||
+                description.includes('need administrator rights in the channel chat')))
+    );
+}
+
+function invalidEntities(error: GrammyError) {
+    const description = error.description.toLowerCase();
+    return (
+        error.error_code === 400 &&
+        (description.includes("can't parse entities") || description.includes('entity_url_invalid'))
     );
 }
 
@@ -48,31 +86,50 @@ function permanent(error: GrammyError) {
     const description = error.description.toLowerCase();
     return (
         lostRights(error) ||
+        invalidEntities(error) ||
         (error.error_code === 400 &&
             (description.includes('message to be replied not found') ||
                 description.includes('chat not found') ||
+                description.includes('group chat was deactivated') ||
                 description.includes('message is too long') ||
                 description.includes('message text is empty') ||
                 description.includes('message thread not found') ||
                 description.includes('topic_closed') ||
                 description.includes('topic closed') ||
-                description.includes('chat was upgraded')))
+                description.includes('chat was upgraded') ||
+                description.includes('business_connection_invalid') ||
+                description.includes('business_peer_invalid') ||
+                description.includes('business_bot_missing_rights') ||
+                description.includes('business_messages_forbidden')))
     );
 }
 
 export function createTelegramDelivery(db: Db, api: Api) {
+    async function failDelivery(
+        chatId: number,
+        business: string | undefined,
+        error: GrammyError,
+    ): Promise<never> {
+        if (!permanent(error)) throw error;
+        if (!business && lostRights(error))
+            await db.update(chats).set({ sendBlocked: true }).where(eq(chats.id, chatId));
+        throw new PermanentTelegramError(error);
+    }
+
     async function sendOne(
         chatId: number,
         text: string,
         options?: Parameters<Api['sendMessage']>[2],
-    ) {
+    ): Promise<Message.TextMessage> {
         try {
             return await api.sendMessage(chatId, text, options);
         } catch (error) {
-            if (!(error instanceof GrammyError) || !permanent(error)) throw error;
-            if (lostRights(error))
-                await db.update(chats).set({ sendBlocked: true }).where(eq(chats.id, chatId));
-            throw new PermanentTelegramError(error);
+            if (!(error instanceof GrammyError)) throw error;
+            if (!invalidEntities(error) || !options?.entities)
+                return failDelivery(chatId, options?.business_connection_id, error);
+            const plain = { ...options };
+            delete plain.entities;
+            return sendOne(chatId, text, plain);
         }
     }
 
@@ -119,29 +176,31 @@ export function createTelegramDelivery(db: Db, api: Api) {
         return sendChunks(chatId, chunks, options, onSent);
     }
 
-    async function canSend(chatId: number, topicId: number) {
+    async function sendSticker(
+        chatId: number,
+        fileId: string,
+        options?: Parameters<Api['sendSticker']>[2],
+        onSent?: (message: Message.StickerMessage) => Promise<void>,
+    ) {
+        try {
+            const message = await api.sendSticker(chatId, fileId, options);
+            await onSent?.(message);
+            return message;
+        } catch (error) {
+            if (!(error instanceof GrammyError)) throw error;
+            if (lostStickerRights(error)) throw new Error('Stickers are not allowed in this chat');
+            if (invalidStickerFile(error))
+                throw new Error('Sticker is no longer available in Telegram');
+            return failDelivery(chatId, options?.business_connection_id, error);
+        }
+    }
+
+    async function canSend(chatId: number) {
         const [chat] = await db
             .select({ sendBlocked: chats.sendBlocked })
             .from(chats)
             .where(eq(chats.id, chatId));
-        if (!chat?.sendBlocked) return true;
-        const options: Parameters<Api['sendMessage']>[2] = {};
-        if (topicId) options.message_thread_id = topicId;
-        let probe: Awaited<ReturnType<Api['sendMessage']>>;
-        try {
-            probe = await send(chatId, 'Checking rights', options);
-        } catch (error) {
-            if (error instanceof PermanentTelegramError && lostRights(error.telegramError))
-                return false;
-            throw error;
-        }
-        await db.update(chats).set({ sendBlocked: false }).where(eq(chats.id, chatId));
-        try {
-            await api.deleteMessage(chatId, probe.message_id);
-        } catch (error) {
-            console.error('Could not delete Telegram rights probe', error);
-        }
-        return true;
+        return !chat?.sendBlocked;
     }
 
     async function getChatMember(chatId: number, userId: number) {
@@ -157,43 +216,71 @@ export function createTelegramDelivery(db: Db, api: Api) {
         }
     }
 
-    async function sendEphemeralReply(message: Message, receiverUserId: number, text: string) {
+    async function sendPrivateReply(message: Message, receiverUserId: number, text: string) {
+        const { id: chatId, type } = message.chat;
+        const direct = type === 'private';
         const id = message.ephemeral_message_id;
-        if (id !== undefined && Date.now() - message.date * 1000 >= 15_000) return;
+        if (!direct && id !== undefined && Date.now() - message.date * 1000 >= 15_000) return;
+
+        // Only a one-to-one chat can use a regular message. Never fall back in groups.
+        const replyParameters = direct
+            ? message.message_id > 0
+                ? { message_id: message.message_id }
+                : undefined
+            : id === undefined
+              ? undefined
+              : { ephemeral_message_id: id };
+        const previewOptions = { link_preview_options: { is_disabled: true } };
 
         try {
-            return await api.sendMessage(message.chat.id, text, {
-                // Non-forum replies can have a thread ID, but sendMessage only accepts topic IDs.
+            const sent = await api.sendMessage(chatId, text, {
+                // Reply thread IDs are not necessarily topic IDs.
                 message_thread_id: message.is_topic_message ? message.message_thread_id : undefined,
-                ephemeral_message_parameters: { receiver_user_id: receiverUserId },
-                reply_parameters: id === undefined ? undefined : { ephemeral_message_id: id },
+                ephemeral_message_parameters: direct
+                    ? undefined
+                    : { receiver_user_id: receiverUserId },
+                reply_parameters: replyParameters,
                 protect_content: true,
-                link_preview_options: { is_disabled: true },
+                ...previewOptions,
             });
+            const ephemeralId = sent.ephemeral_message_id;
+            if (!direct && ephemeralId === undefined) return;
+
+            return async (text: string) => {
+                try {
+                    if (ephemeralId !== undefined)
+                        await api.editEphemeralMessageText(
+                            chatId,
+                            receiverUserId,
+                            ephemeralId,
+                            text,
+                            previewOptions,
+                        );
+                    else await api.editMessageText(chatId, sent.message_id, text, previewOptions);
+                } catch (error) {
+                    // Retrying the whole command could send another placeholder.
+                    console.warn(
+                        'Could not edit a private reply:',
+                        error instanceof GrammyError ? error.error_code : 'request failed',
+                    );
+                }
+            };
         } catch (error) {
             if (
                 !(error instanceof GrammyError) ||
                 (error.error_code !== 400 && error.error_code !== 403)
             )
                 throw error;
-            // An expired command or a chat without ephemeral send rights has no public fallback.
-            console.warn('Telegram rejected an ephemeral reply:', error.error_code);
+            console.warn('Telegram rejected a private reply:', error.error_code);
         }
     }
 
-    async function editEphemeralReply(chatId: number, userId: number, id: number, text: string) {
-        try {
-            await api.editEphemeralMessageText(chatId, userId, id, text, {
-                link_preview_options: { is_disabled: true },
-            });
-        } catch (error) {
-            // Retrying the whole command here could send another placeholder.
-            console.warn(
-                'Could not edit an ephemeral reply:',
-                error instanceof GrammyError ? error.error_code : 'request failed',
-            );
-        }
-    }
-
-    return { send, sendMarkdown, canSend, getChatMember, sendEphemeralReply, editEphemeralReply };
+    return {
+        send,
+        sendMarkdown,
+        sendSticker,
+        canSend,
+        getChatMember,
+        sendPrivateReply,
+    };
 }
