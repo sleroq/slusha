@@ -248,15 +248,10 @@ const server = Bun.serve({
 });
 
 await ingestion.start();
-const stopBackups = scheduleBackups(
-    { databaseUrl, backupDir: resolve(process.env.BACKUP_DIR ?? './backups') },
-    (limit('BACKUP_INTERVAL_SECONDS') ?? 60) * 1000,
-    {
-        recent: limit('BACKUP_KEEP') ?? 10,
-        hourly: limit('BACKUP_KEEP_HOURLY', 0) ?? 24,
-        daily: limit('BACKUP_KEEP_DAILY', 0) ?? 7,
-    },
-);
+const stopBackups = scheduleBackups({
+    databaseUrl,
+    backupDir: resolve(process.env.BACKUP_DIR ?? './backups'),
+});
 console.log(`Slusha started; web listening on ${server.hostname}:${server.port}`);
 let stopping = false;
 async function stop() {

@@ -175,95 +175,87 @@ test.skipIf(!available)(
             expect(await cli.exited).not.toBe(0);
             expect(output).not.toContain(decodeURIComponent(sourceUrl.password));
 
-            const stop = scheduleBackups({ databaseUrl: sourceUrl.toString(), backupDir }, 50, 2);
-            const observed = new Set<string>();
+            const scheduledDir = join(dir, 'scheduled');
+            await mkdir(scheduledDir);
+            const dayMs = 86_400_000;
+            const today = Math.floor(Date.now() / dayMs) * dayMs;
+            const seeded: { name: string; date: Date; age: number }[] = [];
+            for (let age = 1; age <= 220; age++) {
+                for (const hour of [12, 8]) {
+                    const date = new Date(today - age * dayMs + hour * 3_600_000);
+                    const stamp = date.toISOString().replaceAll(':', '-');
+                    const name = `backup-${stamp}-${crypto.randomUUID()}`;
+                    seeded.push({ name, date, age });
+                    await mkdir(join(scheduledDir, name));
+                }
+            }
+            await mkdir(join(scheduledDir, 'unrelated'));
+            await mkdir(join(scheduledDir, 'backup-not-a-timestamp'));
+
+            const stopBroken = scheduleBackups({
+                databaseUrl: brokenUrl.toString(),
+                backupDir: scheduledDir,
+            });
+            await stopBroken();
+            expect((await readdir(scheduledDir)).length).toBe(seeded.length + 2);
+
+            const stop = scheduleBackups(
+                { databaseUrl: sourceUrl.toString(), backupDir: scheduledDir },
+                50,
+            );
             try {
                 const deadline = Date.now() + 10_000;
-                while (observed.size < 3) {
-                    for (const name of await readdir(backupDir))
-                        if (name.startsWith('backup-')) observed.add(name);
+                while (
+                    !(await readdir(scheduledDir)).some((name) =>
+                        name.startsWith(`backup-${new Date(today).toISOString().slice(0, 10)}T`),
+                    )
+                ) {
                     if (Date.now() > deadline)
-                        throw new Error('Timed out waiting for scheduled backups');
+                        throw new Error('Timed out waiting for scheduled backup');
                     await Bun.sleep(20);
                 }
             } finally {
                 await stop();
             }
-            expect(
-                (await readdir(backupDir)).filter((name) => name.startsWith('backup-')).length,
-            ).toBeLessThanOrEqual(2);
+            const remaining = (await readdir(scheduledDir)).sort();
+            const actualDump = remaining.find((name) =>
+                name.startsWith(`backup-${new Date(today).toISOString().slice(0, 10)}T`),
+            );
+            expect(actualDump).toBeDefined();
+            expect(await Bun.file(join(scheduledDir, actualDump!, 'postgres.dump')).exists()).toBe(
+                true,
+            );
 
-            for (let i = 0; i < 11; i++) {
-                await mkdir(
-                    join(
-                        backupDir,
-                        `backup-2000-01-01T00-00-${String(i).padStart(2, '0')}.000Z-${crypto.randomUUID()}`,
-                    ),
-                );
-            }
-            const stopDefault = scheduleBackups(
-                { databaseUrl: sourceUrl.toString(), backupDir },
+            const slots = new Set<string>();
+            const expected = seeded
+                .filter(({ date, age }) => {
+                    if (age > 218) return false;
+                    const monday = new Date(date);
+                    const weekday = (date.getUTCDay() + 6) % 7;
+                    monday.setUTCDate(date.getUTCDate() - weekday);
+                    const week = monday.toISOString().slice(0, 10);
+                    const slot =
+                        age <= 6
+                            ? `day:${age}`
+                            : age <= 36
+                              ? `half:${week}:${weekday < 4 ? 'early' : 'late'}`
+                              : `week:${week}`;
+                    if (slots.has(slot)) return false;
+                    slots.add(slot);
+                    return true;
+                })
+                .map(({ name }) => name);
+            expect(remaining).toEqual(
+                [...expected, actualDump!, 'unrelated', 'backup-not-a-timestamp'].sort(),
+            );
+
+            const stopRestart = scheduleBackups(
+                { databaseUrl: sourceUrl.toString(), backupDir: scheduledDir },
                 50,
             );
-            try {
-                const deadline = Date.now() + 10_000;
-                while (
-                    (await readdir(backupDir)).filter((name) => name.startsWith('backup-')).length >
-                    10
-                ) {
-                    if (Date.now() > deadline)
-                        throw new Error('Timed out waiting for default retention');
-                    await Bun.sleep(20);
-                }
-            } finally {
-                await stopDefault();
-            }
-            expect(
-                (await readdir(backupDir)).filter((name) => name.startsWith('backup-')).length,
-            ).toBe(10);
-
-            for (const name of await readdir(backupDir))
-                await rm(join(backupDir, name), { recursive: true, force: true });
-            const seeded = [
-                'backup-2026-01-05T12-00-00.000Z-00000000-0000-4000-8000-000000000001',
-                'backup-2026-01-05T11-59-00.000Z-00000000-0000-4000-8000-000000000002',
-                'backup-2026-01-05T11-30-00.000Z-00000000-0000-4000-8000-000000000003',
-                'backup-2026-01-05T10-50-00.000Z-00000000-0000-4000-8000-000000000004',
-                'backup-2026-01-05T10-10-00.000Z-00000000-0000-4000-8000-000000000005',
-                'backup-2026-01-04T09-00-00.000Z-00000000-0000-4000-8000-000000000006',
-                'backup-2026-01-04T08-00-00.000Z-00000000-0000-4000-8000-000000000007',
-                'backup-2026-01-03T07-00-00.000Z-00000000-0000-4000-8000-000000000008',
-                'backup-2026-01-02T06-00-00.000Z-00000000-0000-4000-8000-000000000009',
-            ];
-            for (const name of seeded) await mkdir(join(backupDir, name));
-            const stopTiered = scheduleBackups(
-                { databaseUrl: sourceUrl.toString(), backupDir },
-                50,
-                { recent: 2, hourly: 2, daily: 2 },
-            );
-            try {
-                const deadline = Date.now() + 10_000;
-                while (
-                    (await readdir(backupDir)).includes(
-                        'backup-2026-01-02T06-00-00.000Z-00000000-0000-4000-8000-000000000009',
-                    )
-                ) {
-                    if (Date.now() > deadline)
-                        throw new Error('Timed out waiting for tiered retention');
-                    await Bun.sleep(20);
-                }
-            } finally {
-                await stopTiered();
-            }
-            const remaining = (await readdir(backupDir)).sort();
-            // Keeps recent + distinct hourly + distinct daily snapshots, pruning intra-bucket duplicates and older days.
-            expect(remaining).toHaveLength(6);
-            expect(remaining).not.toContain(seeded[2]);
-            expect(remaining).not.toContain(seeded[4]);
-            expect(remaining).not.toContain(seeded[6]);
-            expect(remaining).not.toContain(seeded[8]);
-            const days = new Set(remaining.map((name) => name.slice(7, 17)));
-            expect(days.size).toBeGreaterThanOrEqual(3);
+            await Bun.sleep(150);
+            await stopRestart();
+            expect((await readdir(scheduledDir)).sort()).toEqual(remaining);
         } finally {
             await sourceSessions?.close();
             await targetSessions?.close();

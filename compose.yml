@@ -43,10 +43,6 @@ services:
             WEB_PORT: ${WEB_PORT:-8080}
             SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
             BACKUP_DIR: /app/backups
-            BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-60}
-            BACKUP_KEEP: ${BACKUP_KEEP:-10}
-            BACKUP_KEEP_HOURLY: ${BACKUP_KEEP_HOURLY:-24}
-            BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
         volumes:
             - backup-data:/app/backups
         depends_on:

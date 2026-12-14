@@ -6,14 +6,6 @@ interface BackupOptions {
     backupDir: string;
 }
 
-export type BackupRetention =
-    | number
-    | {
-          recent: number;
-          hourly?: number;
-          daily?: number;
-      };
-
 interface RestoreOptions {
     databaseUrl: string;
     backupSet: string;
@@ -57,7 +49,10 @@ function connectionEnvironment(databaseUrl: string): NodeJS.ProcessEnv {
     const env = Object.fromEntries(
         Object.entries(process.env).filter(([key]) => !key.startsWith('PG')),
     );
-    if (url.hostname) env.PGHOST = decodeURIComponent(url.hostname);
+    if (url.hostname) {
+        const host = decodeURIComponent(url.hostname);
+        env.PGHOST = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    }
     if (url.port) env.PGPORT = url.port;
     if (url.pathname.length > 1) env.PGDATABASE = decodeURIComponent(url.pathname.slice(1));
     if (url.username) env.PGUSER = decodeURIComponent(url.username);
@@ -70,11 +65,20 @@ function connectionEnvironment(databaseUrl: string): NodeJS.ProcessEnv {
     return env;
 }
 
-async function runPostgres(command: string, args: string[], databaseUrl: string) {
+const defaultProcessTimeoutMs = 120_000;
+const staleTempAgeMs = 60 * 60 * 1000;
+
+async function runPostgres(
+    command: string,
+    args: string[],
+    databaseUrl: string,
+    timeoutMs = defaultProcessTimeoutMs,
+) {
     const process = Bun.spawn([command, ...args], {
         env: connectionEnvironment(databaseUrl),
         stdout: 'ignore',
         stderr: 'ignore',
+        signal: AbortSignal.timeout(timeoutMs),
     });
     if ((await process.exited) !== 0)
         throw new Error(`${command} failed; check the connection and database permissions`);
@@ -109,73 +113,77 @@ export async function createBackup({ databaseUrl, backupDir }: BackupOptions): P
     }
 }
 
-function retainedBackups(backups: readonly string[], retention: BackupRetention): Set<string> {
-    if (typeof retention === 'number') return new Set(backups.slice(0, retention));
-    const kept = new Set<string>();
-    const coveredHours = new Set<string>();
-    const coveredDays = new Set<string>();
-    const hourlyLimit = retention.hourly ?? 0;
-    const dailyLimit = retention.daily ?? 0;
-    let hourlyKept = 0;
-    let dailyKept = 0;
+const dayMs = 24 * 60 * 60 * 1000;
 
-    for (const name of backups) {
-        const hour = name.slice(7, 20); // YYYY-MM-DDTHH
-        const day = name.slice(7, 17); // YYYY-MM-DD
-        if (kept.size < retention.recent) {
-            kept.add(name);
-            coveredHours.add(hour);
-            coveredDays.add(day);
-            continue;
-        }
-        if (hourlyKept < hourlyLimit && !coveredHours.has(hour)) {
-            kept.add(name);
-            coveredHours.add(hour);
-            coveredDays.add(day);
-            hourlyKept++;
-            continue;
-        }
-        if (dailyKept < dailyLimit && !coveredDays.has(day)) {
-            kept.add(name);
-            coveredDays.add(day);
-            dailyKept++;
-        }
-    }
-    return kept;
+function backupTimestamp(name: string): number | undefined {
+    const match = /^backup-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.\d{3}Z)-[0-9a-f-]{36}$/.exec(name);
+    if (!match) return undefined;
+    const iso = `${match[1].slice(0, 13)}:${match[1].slice(14, 16)}:${match[1].slice(17)}`;
+    const timestamp = Date.parse(iso);
+    return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === iso
+        ? timestamp
+        : undefined;
 }
 
-export function scheduleBackups(
-    options: BackupOptions,
-    intervalMs = 60_000,
-    retention: BackupRetention = 10,
-) {
+async function scheduledBackup(options: BackupOptions) {
+    const existing = await entries(options.backupDir);
+    const today = Math.floor(Date.now() / dayMs);
+    if (
+        existing.some((entry) => {
+            const timestamp = entry.isDirectory() ? backupTimestamp(entry.name) : undefined;
+            return timestamp !== undefined && Math.floor(timestamp / dayMs) === today;
+        })
+    )
+        return;
+
+    await createBackup(options);
+    const dirEntries = await entries(options.backupDir);
+    const backups = dirEntries
+        .filter((entry) => entry.isDirectory() && backupTimestamp(entry.name) !== undefined)
+        .map((entry) => entry.name)
+        .sort()
+        .reverse();
+    const covered = new Set<string>();
+    const currentDay = Math.floor(Date.now() / dayMs);
+    for (const name of backups) {
+        const timestamp = backupTimestamp(name)!;
+        const day = Math.floor(timestamp / dayMs);
+        const age = currentDay - day;
+        // Unix day 0 was Thursday; align weeks to Monday.
+        const week = Math.floor((day + 3) / 7);
+        const weekday = day + 3 - week * 7;
+        const slot =
+            age <= 6
+                ? `day:${day}`
+                : age <= 36
+                  ? `half:${week}:${weekday < 4 ? 0 : 1}`
+                  : `week:${week}`;
+        if (age <= 218 && !covered.has(slot)) covered.add(slot);
+        else await rm(join(options.backupDir, name), { recursive: true, force: true });
+    }
+
+    const nowMs = Date.now();
+    for (const entry of dirEntries) {
+        if (!entry.isDirectory() || !entry.name.startsWith('.backup-')) continue;
+        const path = join(options.backupDir, entry.name);
+        const info = await lstat(path).catch(() => undefined);
+        if (info && nowMs - info.mtimeMs >= staleTempAgeMs)
+            await rm(path, { recursive: true, force: true });
+    }
+}
+
+export function scheduleBackups(options: BackupOptions, intervalMs = 60_000) {
     let running: Promise<void> | undefined;
-    const timer = setInterval(() => {
+    function check() {
         if (running) return;
-        running = createBackup(options)
-            .then(async () => {
-                const backups = (await entries(options.backupDir))
-                    .filter(
-                        (entry) =>
-                            entry.isDirectory() &&
-                            /^backup-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.\d{3}Z-[0-9a-f-]{36}$/.test(
-                                entry.name,
-                            ),
-                    )
-                    .map((entry) => entry.name)
-                    .sort()
-                    .reverse();
-                const kept = retainedBackups(backups, retention);
-                for (const name of backups) {
-                    if (!kept.has(name))
-                        await rm(join(options.backupDir, name), { recursive: true, force: true });
-                }
-            })
+        running = scheduledBackup(options)
             .catch((error) => console.error('Backup failed:', error))
             .finally(() => {
                 running = undefined;
             });
-    }, intervalMs);
+    }
+    check();
+    const timer = setInterval(check, intervalMs);
     return async () => {
         clearInterval(timer);
         await running;
