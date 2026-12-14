@@ -1,4 +1,5 @@
 import { resolve, sep } from 'node:path';
+import type { BotCommand, LanguageCode } from 'grammy/types';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { createAgentSessions, PostgresStorage } from './agent';
@@ -50,8 +51,21 @@ if (sandboxEnabled) await sandbox.recover();
 const telegramApiRoot = process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org';
 const api = createTelegramApi(botToken, telegramApiRoot);
 const me = await api.getMe();
+
+function registerCommands(commands: BotCommand[], languageCode?: LanguageCode) {
+    return Promise.all([
+        api.setMyCommands(commands, { language_code: languageCode }),
+        api.setMyCommands(
+            commands.map((command) =>
+                command.is_ephemeral ? { ...command, is_ephemeral: false } : command,
+            ),
+            { language_code: languageCode, scope: { type: 'all_private_chats' } },
+        ),
+    ]);
+}
+
 void Promise.all([
-    api.setMyCommands([
+    registerCommands([
         { command: 'start', description: 'Приветствие и настройки' },
         { command: 'help', description: 'Список команд' },
         {
@@ -69,7 +83,7 @@ void Promise.all([
         { command: 'forget', description: 'Сбросить контекст (админ)' },
         { command: 'lobotomy', description: 'Сбросить контекст и файлы (админ)' },
     ]),
-    api.setMyCommands(
+    registerCommands(
         [
             { command: 'start', description: 'Greet and open settings' },
             { command: 'help', description: 'Show command list' },
@@ -88,7 +102,7 @@ void Promise.all([
             { command: 'forget', description: 'Reset conversation context (admin)' },
             { command: 'lobotomy', description: 'Reset context and files (admin)' },
         ],
-        { language_code: 'en' },
+        'en',
     ),
 ]).catch((error) => console.error('Could not register Telegram commands:', error));
 const adminIds = (process.env.BOT_ADMIN_IDS ?? '').split(',').filter(Boolean).map(Number);
