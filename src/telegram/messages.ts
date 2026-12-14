@@ -3,39 +3,79 @@ import { z } from 'zod';
 const file = z.object({ file_id: z.string(), file_size: z.number().optional() });
 const photo = file.extend({ width: z.number().optional(), height: z.number().optional() });
 const photos = z.array(photo);
-const mediaFile = file.extend({ thumbnail: photo.optional() });
+const mediaFile = file.extend({
+    thumbnail: photo.optional(),
+    file_name: z.string().optional(),
+    mime_type: z.string().optional(),
+    duration: z.number().optional(),
+    width: z.number().optional(),
+    height: z.number().optional(),
+    performer: z.string().optional(),
+    title: z.string().optional(),
+});
 const video = mediaFile.extend({ cover: photos.optional() });
 const livePhoto = file.extend({ photo: photos.optional() });
 const sticker = mediaFile.extend({
+    file_unique_id: z.string().optional(),
     is_animated: z.boolean().optional(),
     is_video: z.boolean().optional(),
 });
 
+const entities = z.array(
+    z.object({
+        type: z.string(),
+        offset: z.number(),
+        length: z.number(),
+        url: z.string().optional(),
+        custom_emoji_id: z.string().optional(),
+    }),
+);
+
 export const previewFields = z.object({
     text: z.string().optional(),
     caption: z.string().optional(),
-    entities: z
-        .array(
-            z.object({
-                type: z.string(),
-                offset: z.number(),
-                length: z.number(),
-                custom_emoji_id: z.string().optional(),
-            }),
-        )
-        .optional(),
+    entities: entities.optional(),
+    caption_entities: entities.optional(),
     photo: photos.optional(),
-    document: mediaFile
-        .extend({
-            mime_type: z.string().optional(),
-            file_name: z.string().optional(),
-        })
-        .optional(),
+    document: mediaFile.optional(),
     sticker: sticker.optional(),
     animation: mediaFile.optional(),
     video: video.optional(),
     video_note: mediaFile.optional(),
     audio: mediaFile.optional(),
+    voice: mediaFile.optional(),
+    poll: z
+        .object({
+            question: z.string(),
+            options: z.array(z.object({ text: z.string(), voter_count: z.number().optional() })),
+            total_voter_count: z.number().optional(),
+            is_closed: z.boolean().optional(),
+            type: z.string().optional(),
+            allows_multiple_answers: z.boolean().optional(),
+        })
+        .optional(),
+    location: z.object({ latitude: z.number(), longitude: z.number() }).optional(),
+    venue: z
+        .object({
+            title: z.string(),
+            address: z.string(),
+            location: z.object({ latitude: z.number(), longitude: z.number() }),
+        })
+        .optional(),
+    contact: z.object({ first_name: z.string(), last_name: z.string().optional() }).optional(),
+    dice: z.object({ emoji: z.string(), value: z.number() }).optional(),
+    game: z.object({ title: z.string(), description: z.string().optional() }).optional(),
+    story: z.object({ id: z.number() }).optional(),
+    invoice: z
+        .object({ title: z.string(), currency: z.string(), total_amount: z.number() })
+        .optional(),
+    rich_message: z.object({ blocks: z.array(z.object({ type: z.string() })) }).optional(),
+    checklist: z
+        .object({
+            title: z.string(),
+            tasks: z.array(z.object({ text: z.string(), completion_date: z.number().optional() })),
+        })
+        .optional(),
     live_photo: livePhoto.optional(),
     paid_media: z
         .object({
@@ -52,7 +92,7 @@ export const previewFields = z.object({
 });
 
 type MediaMessage = z.infer<typeof previewFields>;
-type MediaFile = z.infer<typeof file>;
+type MediaFile = z.infer<typeof mediaFile>;
 type PreviewKind =
     | 'photo'
     | 'sticker'
@@ -97,12 +137,6 @@ function documentKind(document: NonNullable<MediaMessage['document']>) {
     )
         return 'video';
     return undefined;
-}
-
-export function isImageMessage(message: MediaMessage) {
-    return Boolean(
-        message.photo?.length || (message.document && documentKind(message.document) === 'image'),
-    );
 }
 
 export function stickerPreview(media: z.infer<typeof sticker>) {
@@ -167,4 +201,82 @@ export function previewSources(message: MediaMessage): PreviewSource[] {
             media.type === 'preview' ? [] : previewSources(media),
         );
     return customEmojiPreviews(message);
+}
+
+export function describeAttachment(message: MediaMessage): string {
+    function describe<T>(kind: string, details?: T) {
+        const json = details && JSON.stringify(details);
+        return `[Telegram attachment: ${kind}${json && json !== '{}' ? ` ${json}` : ''}]`;
+    }
+    function metadata(media: z.infer<typeof mediaFile>) {
+        return {
+            name: media.file_name,
+            mimeType: media.mime_type,
+            sizeBytes: media.file_size,
+            durationSeconds: media.duration,
+            width: media.width,
+            height: media.height,
+            performer: media.performer,
+            title: media.title,
+        };
+    }
+
+    if (message.animation) return describe('animation', metadata(message.animation));
+    if (message.live_photo) return describe('live photo');
+    if (message.photo?.length) return describe('photo');
+    if (message.sticker) return describe('sticker');
+    if (message.video) return describe('video', metadata(message.video));
+    if (message.video_note) return describe('video note', metadata(message.video_note));
+    if (message.voice) return describe('voice', metadata(message.voice));
+    if (message.audio) return describe('audio', metadata(message.audio));
+    if (message.document) return describe('document', metadata(message.document));
+    if (message.paid_media)
+        return describe('paid media', {
+            types: message.paid_media.paid_media.map((item) => item.type),
+        });
+    if (message.poll) return describe('poll', previewFields.shape.poll.parse(message.poll));
+    if (message.venue) return describe('venue', previewFields.shape.venue.parse(message.venue));
+    if (message.location)
+        return describe('location', previewFields.shape.location.parse(message.location));
+    if (message.contact)
+        return describe('contact', {
+            name: [message.contact.first_name, message.contact.last_name].filter(Boolean).join(' '),
+        });
+    if (message.dice) return describe('dice', previewFields.shape.dice.parse(message.dice));
+    if (message.game) return describe('game', previewFields.shape.game.parse(message.game));
+    if (message.story) return describe('story');
+    if (message.invoice)
+        return describe('invoice', previewFields.shape.invoice.parse(message.invoice));
+    if (message.rich_message)
+        return describe('rich message', { blocks: message.rich_message.blocks.length });
+    if (message.checklist)
+        return describe('checklist', previewFields.shape.checklist.parse(message.checklist));
+    return '';
+}
+
+export function hasMessageContent(message: MediaMessage): boolean {
+    return Boolean(
+        message.text ||
+        message.caption ||
+        message.animation ||
+        message.live_photo ||
+        message.photo?.length ||
+        message.sticker ||
+        message.video ||
+        message.video_note ||
+        message.voice ||
+        message.audio ||
+        message.document ||
+        message.paid_media ||
+        message.poll ||
+        message.venue ||
+        message.location ||
+        message.contact ||
+        message.dice ||
+        message.game ||
+        message.story ||
+        message.invoice ||
+        message.rich_message ||
+        message.checklist,
+    );
 }
