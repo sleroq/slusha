@@ -4850,3 +4850,591 @@ test.skipIf(!databaseUrl)(
         });
     },
 );
+
+test.skipIf(!databaseUrl)(
+    'handles Telegram Business end-to-end with isolated storage, tools, disclosure, and zero Langfuse traces',
+    async () => {
+        const langfuseRequests: { path: string; body: string }[] = [];
+        const langfuse = Bun.serve({
+            port: 0,
+            hostname: '127.0.0.1',
+            async fetch(request) {
+                langfuseRequests.push({
+                    path: new URL(request.url).pathname,
+                    body: await request.text(),
+                });
+                return Response.json({});
+            },
+        });
+        const tracing = startTelemetry({
+            LANGFUSE_PUBLIC_KEY: 'pk-test',
+            LANGFUSE_SECRET_KEY: 'sk-test',
+            LANGFUSE_BASE_URL: langfuse.url.origin,
+        });
+        const app = await appFixture({}, undefined, tracing);
+        try {
+            const owner: User = {
+                id: 500,
+                is_bot: false,
+                first_name: 'Bob',
+                username: 'bob_owner',
+            };
+            const connectionId = 'bc_bob_1';
+            const connection: BusinessConnection = {
+                id: connectionId,
+                user: owner,
+                user_chat_id: owner.id,
+                date: Math.floor(Date.now() / 1000),
+                is_enabled: true,
+                rights: { can_reply: true, can_read_messages: true },
+            };
+
+            // Owner configures English locale and custom prompt in their private chat with Slusha.
+            await app.settings.setOption({ scope: 'chat', chatId: owner.id }, 'locale', 'en');
+            await app.settings.setOption(
+                { scope: 'chat', chatId: owner.id },
+                'ai.prompt',
+                'Act as Bob secretary.',
+            );
+
+            await app.settings.setOption(
+                { scope: 'user', userId: owner.id },
+                'ai.businessReplyDelaySeconds',
+                0,
+            );
+            const ownerInstructions = 'For suspected scams, do not reply.';
+            const peerInstructions = 'Always redirect business inquiries to Alice.';
+            await app.settings.setOption(
+                { scope: 'user', userId: owner.id },
+                'ai.businessInstructions',
+                ownerInstructions,
+            );
+            await app.settings.setOption(
+                { scope: 'user', userId: user.id },
+                'ai.businessInstructions',
+                peerInstructions,
+            );
+
+            // 1. Connecting sends clear storage/privacy disclosure to owner DM once.
+            await app.processUpdate({
+                update_id: 1,
+                business_connection: connection,
+            });
+            expect(app.sent).toHaveLength(1);
+            expect(app.sent[0]?.chatId).toBe(owner.id);
+            expect(app.sent[0]?.text).toContain('Langfuse');
+            expect(app.sent[0]?.text).toContain('~/memory.md');
+
+            // Duplicate connection update does not re-send disclosure.
+            await app.processUpdate({
+                update_id: 2,
+                business_connection: connection,
+            });
+            expect(app.sent).toHaveLength(1);
+
+            // 2. Alice's ordinary DM must not see her secretary instructions.
+            let regularPrompt = '';
+            app.faux.setResponses([
+                (context) => {
+                    regularPrompt = getCurrentSystemPrompt(context.messages) ?? '';
+                    return fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('shell', {
+                                command: 'printf "alice-dm-secret" > ~/memory.md',
+                            }),
+                            fauxCodemodeCall('send_reply', { text: 'regular dm reply' }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                fauxAssistantMessage('done'),
+            ]);
+            await app.processUpdate({
+                update_id: 3,
+                message: message(10, 'hello directly to bot', privateChat),
+            });
+            expect(app.sent.at(-1)).toMatchObject({
+                chatId: privateChat.id,
+                text: 'regular dm reply',
+            });
+            expect(app.sent.at(-1)?.options).not.toHaveProperty('business_connection_id');
+            expect(regularPrompt).not.toContain(peerInstructions);
+
+            // 3. Alice sends a business message to Bob (same Telegram chat.id = 42 as Alice's DM!).
+            let businessPrompt = '';
+            let businessToolNames: string[] = [];
+            app.faux.setResponses([
+                (context) => {
+                    businessPrompt = getCurrentSystemPrompt(context.messages) ?? '';
+                    businessToolNames = getCurrentTools(context.messages).map((tool) => tool.name);
+                    return fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('shell', {
+                                command:
+                                    'cat ~/memory.md 2>/dev/null || echo NO_DM_FILE; printf "biz-note" > ~/memory.md',
+                            }),
+                            fauxCodemodeCall('send_reply', {
+                                targetRef: 'm20',
+                                text: 'hello from Bob secretary',
+                            }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                (context) => {
+                    const toolOutput = context.messages
+                        .filter((item) => item.role === 'toolResult')
+                        .map((item) =>
+                            item.content
+                                .filter((block) => block.type === 'text')
+                                .map((block) => block.text)
+                                .join(''),
+                        )
+                        .join('\n');
+                    expect(toolOutput).toContain('NO_DM_FILE');
+                    expect(toolOutput).not.toContain('alice-dm-secret');
+                    return fauxAssistantMessage('done');
+                },
+            ]);
+            await app.processUpdate({
+                update_id: 4,
+                business_message: {
+                    message_id: 20,
+                    date: Math.floor(Date.now() / 1000),
+                    business_connection_id: connectionId,
+                    from: user,
+                    chat: privateChat,
+                    text: 'Hi Bob, are you free at 5?',
+                },
+            });
+
+            // Marked read, typing indicator sent with business_connection_id, reply delivered with business_connection_id.
+            expect(app.readBusinessMessages).toEqual([
+                {
+                    business_connection_id: connectionId,
+                    chat_id: privateChat.id,
+                    message_id: 20,
+                },
+            ]);
+            expect(app.chatActions).toContainEqual({
+                chatId: privateChat.id,
+                action: 'typing',
+                options: { business_connection_id: connectionId },
+            });
+            expect(app.sent.at(-1)).toMatchObject({
+                chatId: privateChat.id,
+                text: 'hello from Bob secretary',
+                options: {
+                    business_connection_id: connectionId,
+                    reply_parameters: { message_id: 20 },
+                },
+            });
+            // Prompt reflects owner settings + business framing; react tool is omitted while other tools remain.
+            expect(businessPrompt).toContain('Act as Bob secretary.');
+            expect(businessPrompt).toContain(ownerInstructions);
+            expect(businessPrompt).not.toContain(peerInstructions);
+            expect(businessPrompt).toContain('Bob (@bob_owner)');
+            expect(businessPrompt).toContain('Alice');
+            expect(businessToolNames).not.toContain('react');
+
+            // 4. Owner manually sending a business_message is stored for context and does NOT trigger a reply.
+            const callsBeforeOwner = app.faux.state.callCount;
+            await app.processUpdate({
+                update_id: 5,
+                business_message: {
+                    message_id: 21,
+                    date: Math.floor(Date.now() / 1000),
+                    business_connection_id: connectionId,
+                    from: owner,
+                    chat: privateChat,
+                    text: 'Actually let us meet at 6.',
+                },
+            });
+            expect(app.faux.state.callCount).toBe(callsBeforeOwner);
+
+            // 5. The next reply uses the updated settings and the existing business context.
+            const updatedInstructions = 'For scheduling questions, suggest Tuesday afternoon.';
+            await app.settings.setOption(
+                { scope: 'user', userId: owner.id },
+                'ai.businessInstructions',
+                updatedInstructions,
+            );
+            app.faux.setResponses([
+                (context) => {
+                    const prompt = getCurrentSystemPrompt(context.messages);
+                    expect(prompt).toContain(updatedInstructions);
+                    expect(prompt).not.toContain(ownerInstructions);
+                    const serialized = JSON.stringify(context.messages);
+                    expect(serialized).toContain('Actually let us meet at 6.');
+                    expect(serialized).not.toContain('hello directly to bot');
+                    return fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('shell', { command: 'cat ~/memory.md' }),
+                            fauxCodemodeCall('history', { query: 'hello' }),
+                            fauxCodemodeCall('send_reply', { text: '6 works!' }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                (context) => {
+                    const toolOutput = context.messages
+                        .filter((item) => item.role === 'toolResult')
+                        .map((item) =>
+                            item.content
+                                .filter((block) => block.type === 'text')
+                                .map((block) => block.text)
+                                .join(''),
+                        )
+                        .join('\n');
+                    expect(toolOutput).toContain('biz-note');
+                    expect(toolOutput).toContain('hello from Bob secretary');
+                    expect(toolOutput).not.toContain('hello directly to bot');
+                    return fauxAssistantMessage('done');
+                },
+            ]);
+            await app.processUpdate({
+                update_id: 6,
+                business_message: {
+                    message_id: 22,
+                    date: Math.floor(Date.now() / 1000),
+                    business_connection_id: connectionId,
+                    from: user,
+                    chat: privateChat,
+                    text: 'Sounds good',
+                },
+            });
+            expect(app.sent.at(-1)?.text).toBe('6 works!');
+
+            // 6. Deleted business message is redacted from session context and removed from stored events.
+            await app.processUpdate({
+                update_id: 7,
+                deleted_business_messages: {
+                    business_connection_id: connectionId,
+                    chat: privateChat,
+                    message_ids: [21],
+                },
+            });
+            app.faux.setResponses([
+                (context) => {
+                    const serialized = JSON.stringify(context.messages);
+                    expect(serialized).not.toContain('Actually let us meet at 6.');
+                    expect(serialized).toContain('A message was deleted');
+                    return fauxAssistantMessage(
+                        [fauxCodemodeCall('send_reply', { text: 'noted' })],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                fauxAssistantMessage('done'),
+            ]);
+            await app.processUpdate({
+                update_id: 8,
+                business_message: {
+                    message_id: 23,
+                    date: Math.floor(Date.now() / 1000),
+                    business_connection_id: connectionId,
+                    from: user,
+                    chat: privateChat,
+                    text: 'Still on?',
+                },
+            });
+            expect(app.sent.at(-1)?.text).toBe('noted');
+
+            // 7. Disconnecting notifies owner and stops further replies.
+            await app.processUpdate({
+                update_id: 9,
+                business_connection: { ...connection, is_enabled: false },
+            });
+            expect(app.sent.at(-1)?.chatId).toBe(owner.id);
+            expect(app.sent.at(-1)?.text).toContain('disconnected');
+            const callsAfterDisconnect = app.faux.state.callCount;
+            await app.processUpdate({
+                update_id: 10,
+                business_message: {
+                    message_id: 24,
+                    date: Math.floor(Date.now() / 1000),
+                    business_connection_id: connectionId,
+                    from: user,
+                    chat: privateChat,
+                    text: 'Anyone there?',
+                },
+            });
+            expect(app.faux.state.callCount).toBe(callsAfterDisconnect);
+
+            // 8. Verify reply_traces only contains Alice's regular DM reply (none for business chat).
+            const traces = await app.db.select().from(replyTraces);
+            expect(traces.every((row) => row.chatId === privateChat.id)).toBe(true);
+            expect(traces).toHaveLength(1);
+
+            await app.close();
+            await tracing.shutdown();
+            await langfuse.stop();
+
+            // 9. Verify Langfuse received traces for the regular DM, and ZERO spans/content for business chats!
+            const exportedBody = langfuseRequests.map((request) => request.body).join('\n');
+            expect(exportedBody).toContain('regular dm reply');
+            expect(exportedBody).not.toContain('langfuse.trace.tags');
+            expect(exportedBody).not.toContain('hello from Bob secretary');
+            expect(exportedBody).not.toContain('Hi Bob, are you free at 5?');
+            expect(exportedBody).not.toContain('biz-note');
+            expect(exportedBody).not.toContain('6 works!');
+            expect(exportedBody).not.toContain('Still on?');
+        } finally {
+            await app.close().catch(() => {});
+            await tracing.shutdown().catch(() => {});
+            await langfuse.stop().catch(() => {});
+        }
+    },
+    15_000,
+);
+
+test.skipIf(!databaseUrl)('secretary waits for a manual reply only when taking over', async () => {
+    await withApp(
+        async ({
+            db,
+            faux,
+            processUpdate,
+            sent,
+            readBusinessMessages,
+            settings,
+            startPendingReplies,
+        }) => {
+            const owner: User = { id: 501, is_bot: false, first_name: 'Bob' };
+            const connection: BusinessConnection = {
+                id: 'secretary',
+                user: owner,
+                user_chat_id: owner.id,
+                date: Math.floor(Date.now() / 1000),
+                is_enabled: true,
+                rights: { can_reply: true, can_read_messages: true },
+            };
+            await processUpdate({ update_id: 1, business_connection: connection });
+            function send(id: number, text: string, from: User = user) {
+                return processUpdate({
+                    update_id: id,
+                    business_message: {
+                        message_id: id,
+                        date: Math.floor(Date.now() / 1000),
+                        chat: privateChat,
+                        from,
+                        text,
+                        business_connection_id: connection.id,
+                    },
+                });
+            }
+            async function pending() {
+                return (await db.select().from(businessChats))[0]!;
+            }
+            await send(2, 'I have a question');
+            expect(faux.state.callCount).toBe(0);
+            const firstDeadline = (await pending()).pendingReplyAt!;
+            expect(firstDeadline.getTime() - Date.now()).toBeGreaterThan(38_000);
+
+            await db.update(businessChats).set({ pendingReplyAt: new Date(0) });
+            await send(3, 'Are you there?');
+            expect((await pending()).pendingReplyAt!.getTime()).toBeGreaterThan(
+                Date.now() + 38_000,
+            );
+            await send(4, 'I can answer that myself', owner);
+            expect((await pending()).pendingReplyEventId).toBeNull();
+            expect(readBusinessMessages).toHaveLength(0);
+
+            await send(5, 'New question');
+            await send(6, 'Here are the details');
+            expect(faux.state.callCount).toBe(0);
+            function reply(text: string) {
+                return [
+                    fauxAssistantMessage([fauxCodemodeCall('send_reply', { text })], {
+                        stopReason: 'toolUse',
+                    }),
+                    fauxAssistantMessage('done'),
+                ];
+            }
+            faux.setResponses([
+                (context) => {
+                    const content = JSON.stringify(context.messages);
+                    expect(content).toContain('New question');
+                    expect(content).toContain('Here are the details');
+                    return reply('Secretary takeover')[0]!;
+                },
+                fauxAssistantMessage('done'),
+            ]);
+            await db.update(businessChats).set({ pendingReplyAt: new Date(0) });
+            const stop = startPendingReplies();
+            try {
+                for (
+                    let attempt = 0;
+                    attempt < 150 && (await pending()).pendingReplyAt;
+                    attempt++
+                ) {
+                    await Bun.sleep(20);
+                }
+                expect((await pending()).pendingReplyAt).toBeNull();
+                expect(sent.at(-1)?.text).toBe('Secretary takeover');
+                expect(readBusinessMessages.at(-1)?.message_id).toBe(6);
+
+                faux.setResponses(reply('Immediate follow-up'));
+                await send(7, 'Follow-up question');
+                expect(sent.at(-1)?.text).toBe('Immediate follow-up');
+                expect((await pending()).pendingReplyAt).toBeNull();
+
+                await db.update(businessChats).set({ secretaryActiveUntil: new Date(0) });
+                await settings.setOption(
+                    { scope: 'user', userId: owner.id },
+                    'ai.businessReplyDelaySeconds',
+                    5,
+                );
+                const calls = faux.state.callCount;
+                await send(8, 'Back after a break');
+                expect(faux.state.callCount).toBe(calls);
+                const remaining = (await pending()).pendingReplyAt!.getTime() - Date.now();
+                expect(remaining).toBeGreaterThan(3000);
+                expect(remaining).toBeLessThanOrEqual(5000);
+                await send(9, 'I will take it from here', owner);
+                expect((await pending()).pendingReplyEventId).toBeNull();
+            } finally {
+                await stop();
+            }
+        },
+    );
+});
+
+test.skipIf(!databaseUrl)(
+    'business chat lazily loads unseen connections, preserves history on reconnect, and routes budget notices to owner',
+    async () => {
+        await withApp(
+            async (app) => {
+                const owner: User = { id: 600, is_bot: false, first_name: 'Carol' };
+                const conn1: BusinessConnection = {
+                    id: 'bc_carol_1',
+                    user: owner,
+                    user_chat_id: owner.id,
+                    date: Math.floor(Date.now() / 1000),
+                    is_enabled: true,
+                    rights: { can_reply: true },
+                };
+                app.telegram.businessConnections = { bc_carol_1: conn1 };
+                await app.settings.setOption(
+                    { scope: 'user', userId: owner.id },
+                    'ai.businessReplyDelaySeconds',
+                    0,
+                );
+                await app.settings.setOption({ scope: 'chat', chatId: owner.id }, 'locale', 'en');
+
+                // First message arrives before any business_connection update -> fetched via getBusinessConnection.
+                app.faux.setResponses([
+                    fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('shell', {
+                                command: 'printf "persisted-across-reconnect" > ~/memory.md',
+                            }),
+                            fauxCodemodeCall('send_reply', { text: 'hi from carol' }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    ),
+                    fauxAssistantMessage('done'),
+                ]);
+                await app.processUpdate({
+                    update_id: 1,
+                    business_message: {
+                        message_id: 1,
+                        date: Math.floor(Date.now() / 1000),
+                        business_connection_id: 'bc_carol_1',
+                        from: user,
+                        chat: privateChat,
+                        text: 'hey carol',
+                    },
+                });
+                expect(app.sent.at(-1)).toMatchObject({
+                    chatId: privateChat.id,
+                    text: 'hi from carol',
+                    options: { business_connection_id: 'bc_carol_1' },
+                });
+
+                // Owner disconnects and reconnects with a NEW business_connection_id; workspace persists.
+                await app.processUpdate({
+                    update_id: 2,
+                    business_connection: { ...conn1, is_enabled: false },
+                });
+                await app.processUpdate({
+                    update_id: 3,
+                    business_connection: { ...conn1, id: 'bc_carol_2', is_enabled: true },
+                });
+                app.faux.setResponses([
+                    fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('shell', { command: 'cat ~/memory.md' }),
+                            fauxCodemodeCall('send_reply', { text: 'still remember you' }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    ),
+                    (context) => {
+                        const toolOutput = context.messages
+                            .filter((item) => item.role === 'toolResult')
+                            .map((item) =>
+                                item.content
+                                    .filter((block) => block.type === 'text')
+                                    .map((block) => block.text)
+                                    .join(''),
+                            )
+                            .join('\n');
+                        expect(toolOutput).toContain('persisted-across-reconnect');
+                        return fauxAssistantMessage('done');
+                    },
+                ]);
+                await app.processUpdate({
+                    update_id: 4,
+                    business_message: {
+                        message_id: 2,
+                        date: Math.floor(Date.now() / 1000),
+                        business_connection_id: 'bc_carol_2',
+                        from: user,
+                        chat: privateChat,
+                        text: 'remember me?',
+                    },
+                });
+                expect(app.sent.at(-1)).toMatchObject({
+                    chatId: privateChat.id,
+                    text: 'still remember you',
+                    options: { business_connection_id: 'bc_carol_2' },
+                });
+
+                const ownerUsage = (await app.db.select().from(usage)).find(
+                    (row) => row.accountType === 'chat' && row.accountId === owner.id,
+                );
+                expect(
+                    ownerUsage!.inputTokens +
+                        ownerUsage!.outputTokens +
+                        ownerUsage!.cacheReadTokens,
+                ).toBeGreaterThan(0);
+
+                // Exhaust the owner's chat budget; a new peer must also be blocked.
+                await app.budgets.recordStandalone(owner.id, owner.id, {
+                    input: 50_000,
+                    output: 0,
+                    cacheRead: 0,
+                });
+                const sentBeforeExhausted = app.sent.length;
+                const newPeer = { id: 44, is_bot: false, first_name: 'Dave' } as const;
+                await app.processUpdate({
+                    update_id: 5,
+                    business_message: {
+                        message_id: 3,
+                        date: Math.floor(Date.now() / 1000),
+                        business_connection_id: 'bc_carol_2',
+                        from: newPeer,
+                        chat: {
+                            id: newPeer.id,
+                            type: 'private',
+                            first_name: newPeer.first_name,
+                        },
+                        text: 'one more thing',
+                    },
+                });
+                expect(app.sent.length).toBe(sentBeforeExhausted + 1);
+                expect(app.sent.at(-1)?.chatId).toBe(owner.id);
+                expect(app.sent.at(-1)?.options).not.toHaveProperty('business_connection_id');
+            },
+            { chat: 50_000 },
+        );
+    },
+);
