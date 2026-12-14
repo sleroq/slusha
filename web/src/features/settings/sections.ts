@@ -1,3 +1,5 @@
+import { parseSkillSettingKey } from '../../../../shared/config-contract.ts';
+
 export const sections = [
     {
         id: 'reply-behavior',
@@ -6,10 +8,8 @@ export const sections = [
             'names',
             'tendToReply',
             'tendToReplyProbability',
-            'tendToIgnore',
             'tendToIgnoreProbability',
             'randomReplyProbability',
-            'responseDelay',
         ],
     },
     {
@@ -20,26 +20,13 @@ export const sections = [
             'ai.reasoningLevel',
             'ai.characterNamesModel',
             'ai.characterNamesReasoningLevel',
-            'availableModels',
-            'ai.imageAttachmentFallbackModel',
-            'ai.temperature',
-            'ai.topK',
-            'ai.topP',
-            'ai.google.structuredOutputs',
+            'ai.stickerDescriptionModel',
         ],
     },
     {
         id: 'context-and-media',
         title: 'Context and media',
-        keys: [
-            'ai.messagesToPass',
-            'ai.messageMaxLength',
-            'ai.includeAttachmentsInHistory',
-            'ai.autoRerouteImageAttachments',
-            'ai.bytesLimit',
-            'filesMaxAge',
-            'maxMessagesToStore',
-        ],
+        keys: ['ai.contextRotationPercent', 'ai.historyRebuildEvents'],
     },
     {
         id: 'tools',
@@ -57,14 +44,17 @@ export const sections = [
             'ai.commentsPromptAddition',
             'ai.hateModePrompt',
             'ai.finalPrompt',
-            'ai.chatActionsToolDescription',
-            'startMessage',
         ],
+    },
+    {
+        id: 'skills',
+        title: 'Skills',
+        keys: [],
     },
     {
         id: 'language-and-reactions',
         title: 'Language and behavior',
-        keys: ['locale', 'hateMode', 'blacklistedReactions', 'nepons'],
+        keys: ['locale', 'hateMode'],
     },
     {
         id: 'access',
@@ -79,35 +69,41 @@ export function sectionFor(id: string) {
     return sections.find((section) => section.id === id);
 }
 
+export function sectionForField(key: string) {
+    if (parseSkillSettingKey(key)) return sectionFor('skills');
+    return sections.find((section) => section.keys.some((item) => item === key));
+}
+
+const fieldLabels = new Map(
+    Object.entries({
+        'ai.prompt': 'Character',
+        'ai.businessInstructions': 'Secretary instructions',
+        'ai.businessReplyDelaySeconds': 'Takeover delay',
+        'ai.prePrompt': 'System prompt',
+        'ai.model': 'Model',
+        'ai.reasoningLevel': 'Reasoning level',
+        'ai.characterNamesModel': 'Character name model',
+        'ai.characterNamesReasoningLevel': 'Character name reasoning level',
+        'ai.stickerDescriptionModel': 'Sticker description model',
+        'ai.contextRotationPercent': 'Context rotation threshold',
+        'ai.historyRebuildEvents': 'Events to keep when rebuilding context',
+        names: 'Names',
+        tendToReply: 'Reply when matched',
+        locale: 'Language',
+        hateMode: 'Hate mode',
+        shellEnabled: 'Allow shell execution',
+        javascriptEnabled: 'Allow JavaScript execution',
+        whitelistEnabled: 'Enable chat whitelist',
+        allowedChatIds: 'Allowed chat IDs (whitelist)',
+    }),
+);
+
 export function titleFor(key: string) {
-    const labels = new Map(
-        Object.entries({
-            'ai.prompt': 'Character',
-            'ai.prePrompt': 'System prompt',
-            'ai.chatActionsToolDescription': 'Chat action guidance (not tool schema)',
-            'ai.model': 'Model',
-            'ai.reasoningLevel': 'Reasoning level',
-            'ai.characterNamesModel': 'Character name model',
-            'ai.characterNamesReasoningLevel': 'Character name reasoning level',
-            'ai.imageAttachmentFallbackModel': 'Image fallback model',
-            'ai.autoRerouteImageAttachments': 'Use image fallback automatically',
-            availableModels: 'Available models',
-            names: 'Names',
-            tendToReply: 'Reply when matched',
-            tendToIgnore: 'Ignore when matched',
-            nepons: 'Fallback replies',
-            blacklistedReactions: 'Blocked reactions',
-            locale: 'Language',
-            hateMode: 'Hate mode',
-            shellEnabled: 'Allow shell execution',
-            javascriptEnabled: 'Allow JavaScript execution',
-            whitelistEnabled: 'Enable chat whitelist',
-            allowedChatIds: 'Allowed chat IDs (whitelist)',
-        }),
-    );
+    const skill = parseSkillSettingKey(key);
+    if (skill) return `${skill.name}: ${skill.part === 'body' ? 'Markdown' : 'Description'}`;
     const last = key.split('.').at(-1) ?? key;
     return (
-        labels.get(key) ??
+        fieldLabels.get(key) ??
         last.replace(/([A-Z])/g, ' $1').replace(/^./, (value) => value.toUpperCase())
     );
 }

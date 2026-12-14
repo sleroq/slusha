@@ -1,4 +1,4 @@
-import { createStore, reconcile, snapshot, untrack } from 'solid-js';
+import { createStore, reconcile, snapshot } from 'solid-js';
 import type {
     ConfigField,
     ConfigOperation,
@@ -31,13 +31,8 @@ export function createSettingsDraft() {
         resetKeys: {},
     });
 
-    function fieldFor(key: string) {
-        return state.fields.find((field) => field.key === key);
-    }
-
-    function errorFor(field: ConfigField): string | undefined {
+    function errorFor(field: ConfigField, raw: string | undefined): string | undefined {
         if (field.kind === 'number') {
-            const raw = state.rawInputs[field.key];
             if (raw !== undefined) {
                 if (raw === '') {
                     if (!field.optional) return 'Enter a number.';
@@ -47,6 +42,9 @@ export function createSettingsDraft() {
             }
 
             if (field.value !== null) {
+                if (field.step === 1 && !Number.isInteger(field.value)) {
+                    return 'Enter a whole number.';
+                }
                 if (field.min !== undefined && field.value < field.min) {
                     return `Use ${field.min} or greater.`;
                 }
@@ -75,29 +73,13 @@ export function createSettingsDraft() {
             return 'Choose a value.';
         }
 
-        if (field.kind === 'matcher-list') {
-            for (const item of field.value) {
-                if (item instanceof Object) {
-                    try {
-                        new RegExp(item.__regex, item.flags);
-                    } catch {
-                        return 'Enter a valid regular expression.';
-                    }
-                }
-            }
-        }
-
         return undefined;
     }
 
-    function validate(key: string) {
-        const field = fieldFor(key);
-        if (!field) return;
-        const error = errorFor(field);
-        setState((current) => {
-            if (error === undefined) delete current.validation[key];
-            else current.validation[key] = error;
-        });
+    function applyValidation(current: DraftState, field: ConfigField) {
+        const error = errorFor(field, current.rawInputs[field.key]);
+        if (error === undefined) delete current.validation[field.key];
+        else current.validation[field.key] = error;
     }
 
     function install(data: { fields: ConfigField[] }) {
@@ -128,7 +110,7 @@ export function createSettingsDraft() {
         return state.fields.filter(isDirty);
     }
 
-    function updateField(field: ConfigField) {
+    function updateField(field: ConfigField, rawInput?: string) {
         const next = copy(field);
         const clearingOptional =
             (next.kind === 'boolean' ||
@@ -141,11 +123,39 @@ export function createSettingsDraft() {
             const index = current.fields.findIndex((item) => item.key === next.key);
             if (index >= 0) reconcile(next)(current.fields[index]);
             current.resetKeys[next.key] = clearingOptional;
-            if (next.kind !== 'number') delete current.rawInputs[next.key];
+            if (rawInput !== undefined) current.rawInputs[next.key] = rawInput;
+            else if (next.kind !== 'number') delete current.rawInputs[next.key];
+
+            // Keep dependent reasoning level valid when switching models so dirty state matches save.
+            if (
+                (next.key === 'ai.model' || next.key === 'ai.characterNamesModel') &&
+                typeof next.value === 'string'
+            ) {
+                const reasoningKey =
+                    next.key === 'ai.characterNamesModel'
+                        ? 'ai.characterNamesReasoningLevel'
+                        : 'ai.reasoningLevel';
+                const reasoningIndex = current.fields.findIndex(
+                    (item) => item.key === reasoningKey,
+                );
+                const reasoning = reasoningIndex >= 0 ? current.fields[reasoningIndex] : undefined;
+                if (reasoning?.kind === 'select' && reasoning.optionsByModel) {
+                    const allowed = reasoning.optionsByModel[next.value];
+                    if (
+                        allowed?.length &&
+                        (typeof reasoning.value !== 'string' || !allowed.includes(reasoning.value))
+                    ) {
+                        reconcile({ ...copy(reasoning), value: 'default' })(
+                            current.fields[reasoningIndex],
+                        );
+                        delete current.resetKeys[reasoningKey];
+                    }
+                }
+            }
+
             if (clearingOptional) delete current.validation[next.key];
+            else applyValidation(current, next);
         });
-        if (clearingOptional) return;
-        validate(next.key);
     }
 
     function updateRaw(field: ConfigField, value: string) {
@@ -154,9 +164,6 @@ export function createSettingsDraft() {
                 updateField({ ...field, value: null });
                 return;
             }
-            setState((current) => {
-                current.rawInputs[field.key] = value;
-            });
             updateField({ ...field, value });
             return;
         }
@@ -166,17 +173,14 @@ export function createSettingsDraft() {
         if (value === '') parsed = null;
         else parsed = Number(value);
 
-        setState((current) => {
-            current.rawInputs[field.key] = value;
-        });
-
         if (value === '' && field.optional) {
-            updateField({ ...field, value: null });
+            updateField({ ...field, value: null }, value);
             return;
         }
 
         if (value !== '' && !Number.isFinite(parsed)) {
             setState((current) => {
+                current.rawInputs[field.key] = value;
                 current.validation[field.key] = 'Enter a valid number.';
             });
             return;
@@ -184,29 +188,14 @@ export function createSettingsDraft() {
 
         if (value === '' && !field.optional) {
             setState((current) => {
+                current.rawInputs[field.key] = value;
                 current.validation[field.key] = 'Enter a number.';
             });
             return;
         }
 
         if (parsed === null) return;
-        updateField({ ...field, value: parsed });
-        setState((current) => {
-            if (field.min !== undefined && parsed < field.min) {
-                current.validation[field.key] = `Use ${field.min} or greater.`;
-            } else if (field.max !== undefined && parsed > field.max) {
-                current.validation[field.key] = `Use ${field.max} or less.`;
-            } else {
-                delete current.validation[field.key];
-            }
-        });
-
-        queueMicrotask(() => {
-            if (untrack(() => state.rawInputs[field.key]) !== value) return;
-            setState((current) => {
-                delete current.validation[field.key];
-            });
-        });
+        updateField({ ...field, value: parsed }, value);
     }
 
     function inputValue(field: ConfigField) {
@@ -231,8 +220,18 @@ export function createSettingsDraft() {
     function cancelReset(key: string) {
         setState((current) => {
             delete current.resetKeys[key];
+            const index = current.fields.findIndex((item) => item.key === key);
+            const field = index >= 0 ? current.fields[index] : undefined;
+            const baselineValue = current.baseline[key];
+            if (field && field.value === null && baselineValue !== undefined) {
+                // SAFETY: current.baseline[key] was captured from the same ConfigField variant on install().
+                const restored = { ...copy(field), value: copy(baselineValue) } as ConfigField;
+                reconcile(restored)(current.fields[index]);
+                applyValidation(current, restored);
+            } else if (field) {
+                applyValidation(current, copy(field));
+            }
         });
-        validate(key);
     }
 
     function setErrors(errors: Record<string, string>) {
@@ -249,9 +248,6 @@ export function createSettingsDraft() {
     }
 
     return {
-        // Kept as a source-compatible escape hatch. Reactivity is provided by
-        // the store itself; callers should read fields/validation directly.
-        subscribe: (_listener: () => void) => () => undefined,
         install,
         isDirty,
         dirtyFields,

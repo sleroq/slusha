@@ -1,5 +1,4 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/solid-query';
-import { z } from 'zod/mini';
 import { createRouter, useBeforeLeave, useLocation, useNavigate } from '@solidjs/router';
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from 'solid-js';
 import {
@@ -12,7 +11,12 @@ import {
     hasOpenDialog,
 } from '@slusha/mini-app/ui';
 import { createTelegramAdapter, type TelegramAdapter } from '@slusha/mini-app/telegram';
-import type { ConfigField, ConfigSelection } from '../../../shared/config-contract.ts';
+import {
+    isAdminOnlySetting,
+    parseSkillSettingKey,
+    type ConfigField,
+    type ConfigSelection,
+} from '../../../shared/config-contract.ts';
 import { createSettingsSession } from '../features/settings/session.ts';
 import {
     AdminBadge,
@@ -23,7 +27,13 @@ import {
     SectionView,
     SettingsLoading,
 } from '../features/settings/editors.tsx';
-import { sectionFor, type SectionId, sections, titleFor } from '../features/settings/sections.ts';
+import {
+    sectionFor,
+    sectionForField,
+    type SectionId,
+    sections,
+    titleFor,
+} from '../features/settings/sections.ts';
 
 type HostFactory = (callbacks: { onBack: () => void; onMain: () => void }) => TelegramAdapter;
 
@@ -98,7 +108,7 @@ function parseRoute(pathname: string, search: string): Route {
         const field = decodeSegment(parts[1]);
         let fieldSection;
         if (field) {
-            const found = sectionFor(field);
+            const found = sectionForField(field);
             if (found) fieldSection = found.id;
         }
         return {
@@ -116,7 +126,7 @@ function parseRoute(pathname: string, search: string): Route {
         let section;
         if (sectionId) section = sectionFor(sectionId);
         let derived;
-        if (field) derived = sectionFor(field);
+        if (field) derived = sectionForField(field);
         return {
             valid:
                 Boolean(section) &&
@@ -153,6 +163,15 @@ function selectionUrl(
     }
     return `${path}?${params.toString()}`;
 }
+
+function parentSettingsUrl({ selection, kind, section }: Route) {
+    if (!selection) return;
+    if (kind === 'editor' && section) return selectionUrl(selection, 'section', section);
+    if (kind !== 'home') return selectionUrl(selection);
+    if (selection.scope !== 'personal') return selectionUrl({ scope: 'personal' });
+}
+
+type SettingsHistoryState = { previousSettingsUrl: string };
 
 export function App(props: AppProps = {}) {
     const queryClient = new QueryClient({
@@ -265,7 +284,7 @@ function RouteOwner(props: {
     registerCanonical: (handler: (selection: ConfigSelection) => void) => void;
     registerHandlers: (handlers: { back: () => void; main: () => void }) => void;
 }) {
-    const location = useLocation();
+    const location = useLocation<SettingsHistoryState>();
     const route = createMemo(() => parseRoute(location.pathname, location.search));
     const navigate = useNavigate();
 
@@ -317,7 +336,7 @@ function RouteOwner(props: {
 type SettingsAppProps = {
     auth: string;
     route: Route;
-    location: ReturnType<typeof useLocation>;
+    location: ReturnType<typeof useLocation<SettingsHistoryState>>;
     navigate: ReturnType<typeof useNavigate>;
     adapter: TelegramAdapter;
     session: ReturnType<typeof createSettingsSession>;
@@ -331,11 +350,12 @@ function SettingsApp(props: SettingsAppProps) {
     const [chatType, setChatType] = createSignal<'private' | 'group'>('private');
     const [chatSearch, setChatSearch] = createSignal('');
     const [pending, setPending] = createSignal<{
-        to: string | number;
         retry: (force?: boolean) => void;
         selection: ConfigSelection | undefined;
     }>();
     const [openDialog, setOpenDialog] = createSignal(false);
+    const [hideAdminSettings, setHideAdminSettings] = createSignal(false);
+    const parentUrl = createMemo(() => parentSettingsUrl(props.route));
     let heading: HTMLHeadingElement | undefined;
     let focusHeading = false;
 
@@ -360,19 +380,12 @@ function SettingsApp(props: SettingsAppProps) {
 
     useBeforeLeave((event) => {
         const from = parseSelection(event.from.search);
-        const target: string | number = event.to;
-        let targetLocation = event.to;
-        const offset = z.number().safeParse(event.to);
-        if (offset.success) {
-            targetLocation = globalThis.location.pathname + globalThis.location.search;
-        }
-        let targetRoute: Route | undefined;
-        const path = z.string().safeParse(targetLocation);
-        if (path.success) {
-            const destination = new URL(path.data, globalThis.location.origin);
-            targetRoute = parseRoute(destination.pathname, destination.search);
-        }
-        const to = targetRoute?.selection;
+        // For a history traversal the browser has already moved, but the router has not.
+        const destination =
+            typeof event.to === 'number'
+                ? globalThis.location
+                : new URL(event.to, globalThis.location.origin);
+        const to = parseRoute(destination.pathname, destination.search).selection;
         const scopeChanged = from?.scope !== to?.scope || from?.chatId !== to?.chatId;
         if (!scopeChanged) return;
         if (session.saving()) {
@@ -381,7 +394,7 @@ function SettingsApp(props: SettingsAppProps) {
         }
         if (!session.dirty()) return;
         event.preventDefault();
-        setPending({ to: target, retry: (force) => event.retry(force), selection: to });
+        setPending({ retry: (force) => event.retry(force), selection: to });
         setDialog('unsaved');
     });
 
@@ -392,17 +405,18 @@ function SettingsApp(props: SettingsAppProps) {
     createEffect(
         () => [
             session.dirty(),
+            saveLabel(),
             session.saving(),
             Object.keys(session.validation()).join(','),
             openDialog(),
-            canGoBack(),
+            parentUrl(),
         ],
         () => {
             const dirty = session.dirty();
             const saving = session.saving();
             props.adapter.sync({
                 confirmClosing: dirty,
-                backVisible: canGoBack() || openDialog(),
+                backVisible: Boolean(parentUrl()) || openDialog(),
                 main: {
                     text: saveLabel(),
                     visible: dirty,
@@ -413,20 +427,15 @@ function SettingsApp(props: SettingsAppProps) {
         },
     );
 
-    function canGoBack() {
-        return props.route.kind !== 'home' || props.route.selection?.scope !== 'personal';
-    }
-
     function routeTo(
         selection: ConfigSelection,
         kind: Route['kind'] = 'home',
         section?: string,
         field?: string,
-        replace = false,
     ) {
         focusHeading = true;
         props.navigate(selectionUrl(selection, kind, section, field), {
-            replace,
+            state: { previousSettingsUrl: props.location.pathname + props.location.search },
         });
     }
 
@@ -439,21 +448,16 @@ function SettingsApp(props: SettingsAppProps) {
             dismissTopDialog();
             return;
         }
-        if (props.route.kind === 'editor') {
-            const section = props.route.section;
-            if (section) routeTo(props.route.selection!, 'section', section);
-            else routeTo(props.route.selection!);
-            return;
+        const parent = parentUrl();
+        if (!parent) return;
+        focusHeading = true;
+        const state = props.location.state;
+        if (state?.previousSettingsUrl === parent) {
+            props.navigate(-1);
+        } else {
+            // A direct link has no parent entry to return to.
+            props.navigate(parent, { replace: true, state });
         }
-        if (props.route.kind === 'section') {
-            routeTo(props.route.selection!);
-            return;
-        }
-        if (props.route.selection?.scope !== 'personal') {
-            routeTo({ scope: 'personal' });
-            return;
-        }
-        props.navigate(-1);
     }
 
     function handleMain() {
@@ -511,9 +515,8 @@ function SettingsApp(props: SettingsAppProps) {
     }
 
     function openChatSettings(type: 'private' | 'group') {
-        const config = data();
-        if (type === 'private' && config && !config.isAdmin) {
-            const chat = config.chats.find((item) => item.type === 'private');
+        if (type === 'private' && !showAdminSettings()) {
+            const chat = visibleChats().find((item) => item.type === 'private');
             if (chat) requestSelection({ scope: 'private', chatId: chat.id });
             return;
         }
@@ -523,15 +526,47 @@ function SettingsApp(props: SettingsAppProps) {
     }
 
     const data = () => session.query.data;
+    const showAdminSettings = () => data()?.isAdmin === true && !hideAdminSettings();
+    const hasAdminEdits = () =>
+        session.dirtyFields().some((field) => isAdminOnlySetting(field.key));
+    const visibleFields = createMemo(() =>
+        session.fields().filter((field) => {
+            if (parseSkillSettingKey(field.key)) {
+                return (
+                    showAdminSettings() &&
+                    props.route.selection?.scope === 'global' &&
+                    data()?.scope === 'global'
+                );
+            }
+            return showAdminSettings() || !isAdminOnlySetting(field.key);
+        }),
+    );
+    const visibleChats = createMemo(() => {
+        const chats = data()?.chats ?? [];
+        if (!hideAdminSettings()) return chats;
+        return chats.filter((chat) => chat.membership === 'member');
+    });
+
+    const adminOnlyScope = () =>
+        props.route.selection?.scope === 'global' && data()?.scope === 'global';
     const chatList = createMemo(() => {
         const query = chatSearch().toLocaleLowerCase();
-        return (data()?.chats ?? []).filter(
+        const chats = visibleChats().filter(
             (chat) => chat.type === chatType() && chat.title.toLocaleLowerCase().includes(query),
         );
+        if (!showAdminSettings()) return chats;
+        return chats.sort((a, b) => {
+            const costA = a.usage?.costUsd ?? -Infinity;
+            const costB = b.usage?.costUsd ?? -Infinity;
+            if (costA !== costB) return costB - costA;
+            const activeA = a.usage?.lastActiveAt ? Date.parse(a.usage.lastActiveAt) : -Infinity;
+            const activeB = b.usage?.lastActiveAt ? Date.parse(b.usage.lastActiveAt) : -Infinity;
+            return activeA === activeB ? 0 : activeB - activeA;
+        });
     });
     const editorField = createMemo(() => {
         if (!props.route.field) return undefined;
-        return session.fields().find((field) => field.key === props.route.field);
+        return visibleFields().find((field) => field.key === props.route.field);
     });
     const saveRetry = createMemo<(() => void) | undefined>(() => {
         const error = session.saveError();
@@ -546,7 +581,25 @@ function SettingsApp(props: SettingsAppProps) {
         if (session.saving()) return 'Saving…';
         return 'Save and continue';
     }
+    const availableSections = createMemo(() =>
+        sections
+            .map((item) => {
+                if (item.id === 'skills') {
+                    return {
+                        ...item,
+                        keys: visibleFields()
+                            .filter((field) => parseSkillSettingKey(field.key))
+                            .map((field) => field.key),
+                    };
+                }
+                return item;
+            })
+            .filter((item) =>
+                item.keys.some((key) => visibleFields().some((field) => field.key === key)),
+            ),
+    );
     const pageTitle = createMemo(() => {
+        if (hiddenInRegularView()) return 'Settings';
         if (editorField()) return titleFor(editorField()!.key);
         if (props.route.section) return sectionFor(props.route.section)!.title;
         if (props.route.selection?.scope === 'personal') {
@@ -557,11 +610,32 @@ function SettingsApp(props: SettingsAppProps) {
         if (chat) return chat.title;
         return 'Chat Settings';
     });
-    const availableSections = createMemo(() =>
-        sections.filter((item) =>
-            item.keys.some((key) => session.fields().some((field) => field.key === key)),
-        ),
-    );
+
+    function hiddenInRegularView() {
+        const { selection, field, section } = props.route;
+        if (
+            (section === 'skills' || (field && parseSkillSettingKey(field))) &&
+            (selection?.scope !== 'global' || (data() && !showAdminSettings()))
+        )
+            return true;
+        if ((section === 'tools' || section === 'prompts') && data() && !showAdminSettings())
+            return true;
+        if (!hideAdminSettings()) return false;
+        if (selection?.scope === 'global') return true;
+        if (
+            selection?.chatId !== undefined &&
+            data() &&
+            !visibleChats().some(
+                (chat) => chat.id === selection.chatId && chat.type === selection.scope,
+            )
+        ) {
+            return true;
+        }
+        if (field) return isAdminOnlySetting(field);
+        return Boolean(
+            section && data() && !availableSections().some((item) => item.id === section),
+        );
+    }
 
     return (
         <main
@@ -573,22 +647,50 @@ function SettingsApp(props: SettingsAppProps) {
             }}
         >
             <header class="app-header">
-                <Show when={canGoBack() && !props.adapter.nativeBack}>
+                <Show when={parentUrl() && !props.adapter.nativeBack}>
                     <Button class="button-plain back-button" onClick={back}>
                         ‹ Back
                     </Button>
                 </Show>
                 <h1 ref={(element) => (heading = element)} tabindex={-1}>
                     {pageTitle()}
-                    <Show
-                        when={
-                            props.route.selection?.scope === 'global' && data()?.scope === 'global'
-                        }
-                    >
+                    <Show when={adminOnlyScope() && !hideAdminSettings()}>
                         <AdminBadge />
                     </Show>
                 </h1>
+                <Show
+                    when={
+                        data()?.isAdmin &&
+                        props.route.kind === 'home' &&
+                        props.route.selection?.scope === 'personal'
+                    }
+                >
+                    <button
+                        type="button"
+                        class="admin-view-toggle"
+                        aria-label="Show admin settings"
+                        aria-pressed={showAdminSettings() ? 'true' : 'false'}
+                        aria-disabled={hasAdminEdits() || session.saving() ? 'true' : undefined}
+                        title={
+                            hasAdminEdits()
+                                ? 'Save your admin changes before hiding admin settings'
+                                : undefined
+                        }
+                        onClick={() => {
+                            if (!hasAdminEdits() && !session.saving())
+                                setHideAdminSettings((hidden) => !hidden);
+                        }}
+                    >
+                        Admin <span aria-hidden="true">{showAdminSettings() ? '✓' : '–'}</span>
+                    </button>
+                </Show>
             </header>
+            <Show when={hiddenInRegularView()}>
+                <p class="empty">These settings are hidden in the regular view.</p>
+                <Button onClick={() => routeTo({ scope: 'personal' })}>
+                    Back to personal settings
+                </Button>
+            </Show>
             <Show when={session.query.isFetching && session.fields().length > 0}>
                 <p class="refreshing" role="status">
                     Refreshing…
@@ -616,14 +718,19 @@ function SettingsApp(props: SettingsAppProps) {
             </Show>
             <Show
                 when={
+                    !hiddenInRegularView() &&
                     !session.query.isPending &&
                     !(session.query.isError && session.fields().length === 0)
                 }
             >
                 <Show when={!props.route.field && props.route.section}>
                     <SectionView
-                        section={sectionFor(props.route.section!)!}
-                        fields={session.fields()}
+                        section={
+                            availableSections().find((item) => item.id === props.route.section) ??
+                            sectionFor(props.route.section!)!
+                        }
+                        adminOnlyScope={adminOnlyScope()}
+                        fields={visibleFields()}
                         saving={session.saving()}
                         validation={session.validation()}
                         resetKeys={session.resetKeys()}
@@ -642,6 +749,7 @@ function SettingsApp(props: SettingsAppProps) {
                     <Show when={editorField()} fallback={<NotFound />}>
                         <EditorView
                             field={editorField()}
+                            adminOnlyScope={adminOnlyScope()}
                             saving={session.saving()}
                             validation={session.validation()}
                             reset={session.resetKeys().has(editorField()!.key)}
@@ -661,8 +769,12 @@ function SettingsApp(props: SettingsAppProps) {
                     }
                 >
                     <PersonalView
-                        data={data()}
-                        fields={session.fields()}
+                        chats={visibleChats()}
+                        showAdminSettings={showAdminSettings()}
+                        showGlobal={
+                            showAdminSettings() && data()?.scopes.includes('global') === true
+                        }
+                        fields={visibleFields()}
                         saving={session.saving()}
                         validation={session.validation()}
                         resetKeys={session.resetKeys()}
@@ -685,7 +797,7 @@ function SettingsApp(props: SettingsAppProps) {
                     }
                 >
                     <ScopeView
-                        fields={session.fields()}
+                        fields={visibleFields()}
                         sections={availableSections()}
                         saving={session.saving()}
                         onOpen={(id) => routeTo(props.route.selection!, 'section', id)}
@@ -716,13 +828,20 @@ function SettingsApp(props: SettingsAppProps) {
                             value={chatSearch()}
                             onInput={(event) => setChatSearch(event.currentTarget.value)}
                         />
+                        <Show when={showAdminSettings()}>
+                            <p class="chat-picker-cost-label">
+                                Estimated model cost this week (UTC)
+                            </p>
+                        </Show>
                         <For each={chatList()}>
                             {(chat) => (
                                 <button
                                     type="button"
                                     aria-labelledby={`chat-name-${chat.id}`}
                                     aria-describedby={
-                                        data()?.isAdmin ? `chat-membership-${chat.id}` : undefined
+                                        showAdminSettings()
+                                            ? `chat-membership-${chat.id} chat-cost-${chat.id}`
+                                            : undefined
                                     }
                                     onClick={() => {
                                         setDialog();
@@ -735,11 +854,30 @@ function SettingsApp(props: SettingsAppProps) {
                                     <span class="chat-picker-name" id={`chat-name-${chat.id}`}>
                                         {chat.title}
                                     </span>
-                                    <Show when={data()?.isAdmin}>
+                                    <Show when={showAdminSettings()}>
                                         <ChatMembership
                                             id={`chat-membership-${chat.id}`}
                                             status={chat.membership}
                                         />
+                                        <span
+                                            class="chat-picker-cost"
+                                            id={`chat-cost-${chat.id}`}
+                                            aria-label={
+                                                chat.usage?.costUsd == null
+                                                    ? 'No recorded cost'
+                                                    : chat.usage.costUsd > 0 &&
+                                                        chat.usage.costUsd < 0.01
+                                                      ? 'Less than 0.01 US dollars'
+                                                      : `${chat.usage.costUsd.toFixed(2)} US dollars`
+                                            }
+                                        >
+                                            {chat.usage?.costUsd == null
+                                                ? '—'
+                                                : chat.usage.costUsd > 0 &&
+                                                    chat.usage.costUsd < 0.01
+                                                  ? '<$0.01'
+                                                  : `$${chat.usage.costUsd.toFixed(2)}`}
+                                        </span>
                                     </Show>
                                 </button>
                             )}
@@ -764,7 +902,7 @@ function SettingsApp(props: SettingsAppProps) {
                         <Button
                             class="button-plain"
                             disabled={session.saving()}
-                            onClick={() => setDialog()}
+                            onClick={() => closeUnsaved()}
                         >
                             Stay
                         </Button>
@@ -777,7 +915,8 @@ function SettingsApp(props: SettingsAppProps) {
                     title={`Revert ${titleFor(resetField()?.key ?? '')}?`}
                     onClose={() => setDialog()}
                 >
-                    <p>This setting will return to its inherited value when you save.</p>
+                    <p>This setting will return to its inherited value when you save:</p>
+                    <pre>{JSON.stringify(resetField()?.inheritedValue ?? null, null, 2)}</pre>
                     <div class="dialog-actions">
                         <Button class="button-primary" onClick={confirmReset}>
                             Revert

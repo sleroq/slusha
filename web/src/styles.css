@@ -19,6 +19,28 @@
     gap: 0.125rem;
     font-size: 1.05rem;
 }
+.admin-view-toggle {
+    position: absolute;
+    inset-inline-end: 0;
+    display: inline-flex;
+    min-height: 2.75rem;
+    align-items: center;
+    gap: 0.25rem;
+    padding-inline: 0.5rem;
+    border-radius: 0.625rem;
+    color: var(--tg-theme-link-color, #1976c9);
+    font-size: 0.8rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.admin-view-toggle span {
+    display: inline-grid;
+    inline-size: 1em;
+    place-items: center;
+}
+.admin-view-toggle[aria-disabled='true'] {
+    color: var(--tg-theme-hint-color, #707579);
+}
 .admin-badge {
     display: inline-flex;
     align-items: center;
@@ -228,17 +250,6 @@
 .reset-cancel {
     font-size: 0.8rem;
 }
-.view-enter {
-    animation: view-enter 0.12s ease-out;
-}
-@keyframes view-enter {
-    from {
-        opacity: 0;
-    }
-    to {
-        opacity: 1;
-    }
-}
 .chat-picker {
     display: grid;
     gap: 0.5rem;
@@ -260,6 +271,17 @@
 .chat-picker-name {
     min-width: 0;
     overflow-wrap: anywhere;
+}
+.chat-picker-cost-label {
+    margin: 0.5rem 0 0;
+    color: var(--tg-theme-hint-color, #707579);
+    font-size: 0.75rem;
+}
+.chat-picker-cost {
+    flex-shrink: 0;
+    margin-inline-start: auto;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 .chat-membership {
     display: inline-flex;
@@ -326,26 +348,4 @@
     border: 0;
     border-radius: 0.75rem;
     padding: 0.5rem 0.75rem;
-}
-.object-editor {
-    display: grid;
-    gap: 0.5rem;
-}
-.object-row {
-    display: flex;
-    gap: 0.5rem;
-    padding: 0.5rem;
-    border-radius: 0.75rem;
-    background: var(--tg-theme-secondary-bg-color, #f2f3f5);
-}
-.object-row > div {
-    flex: 1;
-}
-.object-row input {
-    margin: 0.2rem 0;
-    background: var(--tg-theme-bg-color, #fff);
-}
-.object-row button {
-    border: 0;
-    background: none;
 }

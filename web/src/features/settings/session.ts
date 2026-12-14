@@ -119,7 +119,10 @@ export function createSettingsSession(props: {
     }
 
     function installCached(selection: ConfigSelection) {
-        const cached = client.getQueryData<ConfigResponse>(configQueryKey(selection));
+        const queryKey = configQueryKey(selection);
+        const cached = client.getQueryData<ConfigResponse>(queryKey);
+        installed = cached;
+        installedKey = queryKey.join(':');
         if (cached) draft.install(cached);
         else draft.install({ fields: [] });
     }
@@ -145,14 +148,20 @@ export function createSettingsSession(props: {
             }
 
             if (selection.scope === 'global') {
-                await client.invalidateQueries({
-                    queryKey: ['config', 'private'],
-                    refetchType: 'none',
-                });
-                await client.invalidateQueries({
-                    queryKey: ['config', 'group'],
-                    refetchType: 'none',
-                });
+                await Promise.all([
+                    client.invalidateQueries({
+                        queryKey: ['config', 'personal'],
+                        refetchType: 'none',
+                    }),
+                    client.invalidateQueries({
+                        queryKey: ['config', 'private'],
+                        refetchType: 'none',
+                    }),
+                    client.invalidateQueries({
+                        queryKey: ['config', 'group'],
+                        refetchType: 'none',
+                    }),
+                ]);
             }
 
             draft.install(response);

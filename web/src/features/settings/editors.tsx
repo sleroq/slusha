@@ -3,8 +3,6 @@ import {
     isAdminOnlySetting,
     type ConfigChat,
     type ConfigField,
-    type ConfigResponse,
-    type Matcher,
 } from '../../../../shared/config-contract.ts';
 import {
     Button,
@@ -19,6 +17,7 @@ import {
 import { labelId, type SectionId, titleFor } from './sections.ts';
 
 type Validation = Record<string, string>;
+const takeoverDelayHelpId = 'takeover-delay-help';
 
 function visibleField(key: string, fields: ConfigField[], resetKeys: ReadonlySet<string>) {
     const field = fields.find((item) => item.key === key);
@@ -82,7 +81,9 @@ export function ChatMembership(props: { id: string; status: ConfigChat['membersh
 }
 
 export function PersonalView(props: {
-    data: ConfigResponse | undefined;
+    chats: ConfigChat[];
+    showAdminSettings: boolean;
+    showGlobal: boolean;
     fields: ConfigField[];
     saving: boolean;
     validation: Validation;
@@ -101,22 +102,19 @@ export function PersonalView(props: {
         'ai.reasoningLevel',
         'ai.characterNamesModel',
         'ai.characterNamesReasoningLevel',
+        'ai.stickerDescriptionModel',
     ];
-    const otherSettingGroups = [['locale', 'hateMode'], ['shellEnabled']];
-    const about = () =>
-        props.fields.find(
-            (field): field is Extract<ConfigField, { kind: 'text' }> =>
-                field.key === 'profile.about' && field.kind === 'text',
-        );
+    const otherSettingGroups = [
+        ['locale', 'hateMode'],
+        ['shellEnabled'],
+        ['ai.businessInstructions', 'ai.businessReplyDelaySeconds'],
+    ];
     const model = () =>
         props.fields.find(
             (field): field is Extract<ConfigField, { kind: 'select' }> =>
                 field.key === 'ai.model' && field.kind === 'select',
         );
-    const chats = (type: ConfigChat['type']) =>
-        props.data?.chats.filter((chat) => chat.type === type) ?? [];
-    const error = () => props.validation['profile.about'];
-    const errorId = 'field-profile-about-error';
+    const chats = (type: ConfigChat['type']) => props.chats.filter((chat) => chat.type === type);
     const hasInlineFields = (keys: readonly string[]) =>
         keys.some((key) => visibleField(key, props.fields, props.resetKeys));
     const inlineFields = (keys: readonly string[]) => (
@@ -208,38 +206,6 @@ export function PersonalView(props: {
                         </Show>
                     )}
                 </For>
-                <Show when={about()}>
-                    <Surface>
-                        <Row>
-                            <Field
-                                label="What should Slusha know about you?"
-                                error={error()}
-                                errorId={errorId}
-                            >
-                                <textarea
-                                    aria-label="What should Slusha know about you?"
-                                    aria-describedby={error() ? errorId : undefined}
-                                    aria-invalid={error() ? 'true' : undefined}
-                                    maxlength={about()?.maxLength}
-                                    value={about()?.value ?? ''}
-                                    disabled={props.saving || !about()?.writable}
-                                    onInput={(event) => {
-                                        const field = about();
-                                        if (field) {
-                                            props.onChange({
-                                                ...field,
-                                                value: event.currentTarget.value,
-                                            });
-                                        }
-                                    }}
-                                />
-                            </Field>
-                            <Show when={about() && !about()!.writable}>
-                                <small class="hint">This setting is read-only.</small>
-                            </Show>
-                        </Row>
-                    </Surface>
-                </Show>
                 <Show when={props.fields.some((field) => field.key === 'ai.prompt')}>
                     <Surface>
                         <RowButton
@@ -253,9 +219,11 @@ export function PersonalView(props: {
             <p class="section-heading">Chat settings</p>
             <Surface>
                 <RowButton
-                    label={props.data?.isAdmin ? 'Private Chats Options' : 'Private chat settings'}
+                    label={
+                        props.showAdminSettings ? 'Private Chats Options' : 'Private chat settings'
+                    }
                     detail={
-                        props.data?.isAdmin && chats('private').length === 1
+                        props.showAdminSettings && chats('private').length === 1
                             ? chats('private')[0].title
                             : undefined
                     }
@@ -267,7 +235,7 @@ export function PersonalView(props: {
                     disabled={props.saving || chats('group').length === 0}
                     onClick={() => props.onScope('group')}
                 />
-                <Show when={props.data?.scopes.includes('global')}>
+                <Show when={props.showGlobal}>
                     <RowButton
                         label="Global Settings"
                         detail={<AdminBadge />}
@@ -358,6 +326,7 @@ export function SettingsLoading(props: { personal: boolean }) {
 
 export function SectionView(props: {
     section: { title: string; keys: readonly string[] };
+    adminOnlyScope: boolean;
     fields: ConfigField[];
     saving: boolean;
     validation: Validation;
@@ -381,6 +350,7 @@ export function SectionView(props: {
                             <Show when={field()}>
                                 <SettingField
                                     field={field()!}
+                                    adminOnlyScope={props.adminOnlyScope}
                                     saving={props.saving}
                                     error={props.validation[key]}
                                     reset={props.resetKeys.has(key)}
@@ -403,6 +373,7 @@ export function SectionView(props: {
 
 export function EditorView(props: {
     field: ConfigField | undefined;
+    adminOnlyScope: boolean;
     saving: boolean;
     reset: boolean;
     validation: Validation;
@@ -419,7 +390,7 @@ export function EditorView(props: {
                 <Row class="editor-row">
                     <div class="editor-label">
                         <span id={labelId(props.field!.key)}>{titleFor(props.field!.key)}</span>
-                        <Show when={isAdminOnlySetting(props.field!.key)}>
+                        <Show when={!props.adminOnlyScope && isAdminOnlySetting(props.field!.key)}>
                             <AdminBadge />
                         </Show>
                         <Show when={props.field!.overridden && !props.reset}>
@@ -480,6 +451,7 @@ type FieldEditorProps = {
 
 function SettingField(props: {
     field: ConfigField;
+    adminOnlyScope?: boolean;
     saving: boolean;
     error?: string;
     reset: boolean;
@@ -508,7 +480,7 @@ function SettingField(props: {
         >
             <div class="setting-label">
                 <span id={labelId(props.field.key)}>{titleFor(props.field.key)}</span>
-                <Show when={isAdminOnlySetting(props.field.key)}>
+                <Show when={!props.adminOnlyScope && isAdminOnlySetting(props.field.key)}>
                     <AdminBadge />
                 </Show>
                 <Show when={!props.reset && (props.field.overridden || props.isDirty(props.field))}>
@@ -536,6 +508,18 @@ function SettingField(props: {
             </div>
             <Show when={props.reset}>
                 <p class="reset-pending">This setting will be reset when you save.</p>
+            </Show>
+            <Show when={props.field.key === 'ai.businessInstructions'}>
+                <p class="hint" id="business-instructions-help">
+                    Applies only to Telegram Business chats. For example, ask Slusha to flag
+                    suspected scams.
+                </p>
+            </Show>
+            <Show when={props.field.key === 'ai.businessReplyDelaySeconds'}>
+                <p class="hint" id={takeoverDelayHelpId}>
+                    After 10 minutes of chat inactivity, Slusha waits this many seconds for you to
+                    reply manually before taking over. Set to 0 for no wait.
+                </p>
             </Show>
             <fieldset disabled={props.saving || !props.field.writable}>
                 <FieldEditor
@@ -572,11 +556,8 @@ function FieldEditor(props: FieldEditorProps) {
             <Show when={kind() === 'select'}>
                 <SelectField {...props} />
             </Show>
-            <Show when={kind() === 'matcher-list' || kind() === 'string-list'}>
+            <Show when={kind() === 'string-list'}>
                 <ListField {...props} />
-            </Show>
-            <Show when={kind() === 'object-list'}>
-                <ObjectField {...props} />
             </Show>
             <Show when={kind() === 'text'}>
                 <TextField {...props} />
@@ -682,6 +663,13 @@ function RangeField(props: FieldEditorProps) {
         if (value.kind === 'range') return value;
         return undefined;
     };
+
+    const describedBy = () => {
+        const key = field()!.key;
+        const helpId = key === 'ai.businessReplyDelaySeconds' ? takeoverDelayHelpId : undefined;
+        return [helpId, errorId(key, props.error)].filter(Boolean).join(' ') || undefined;
+    };
+
     return (
         <Show when={field()}>
             <div class="range-field">
@@ -696,7 +684,7 @@ function RangeField(props: FieldEditorProps) {
                     step={field()!.step}
                     disabled={props.saving}
                     labelledBy={labelId(field()!.key)}
-                    describedBy={errorId(field()!.key, props.error)}
+                    describedBy={describedBy()}
                     invalid={Boolean(props.error)}
                     onChange={(value) => {
                         const current = field();
@@ -749,6 +737,7 @@ function TextField(props: FieldEditorProps) {
         if (value.kind === 'text') return value;
         return undefined;
     };
+
     return (
         <Show when={field()}>
             <Field error={props.error} errorId={errorId(field()!.key, props.error)}>
@@ -768,7 +757,16 @@ function TextField(props: FieldEditorProps) {
                 >
                     <textarea
                         aria-labelledby={labelId(field()!.key)}
-                        aria-describedby={errorId(field()!.key, props.error)}
+                        aria-describedby={
+                            [
+                                field()!.key === 'ai.businessInstructions'
+                                    ? 'business-instructions-help'
+                                    : undefined,
+                                errorId(field()!.key, props.error),
+                            ]
+                                .filter(Boolean)
+                                .join(' ') || undefined
+                        }
                         aria-invalid={props.error ? 'true' : undefined}
                         maxlength={field()!.maxLength}
                         value={props.inputValue(field()!)}
@@ -782,56 +780,25 @@ function TextField(props: FieldEditorProps) {
 
 function ListField(props: FieldEditorProps) {
     const [text, setText] = createSignal('');
-    const [regex, setRegex] = createSignal(false);
-    const [regexError, setRegexError] = createSignal('');
     const field = () => {
         const value = props.field;
-        if (value.kind === 'matcher-list' || value.kind === 'string-list') {
+        if (value.kind === 'string-list') {
             return value;
         }
         return undefined;
     };
 
-    const display = (item: Matcher) => {
-        if (!(item instanceof Object)) return item;
-        return `/${item.__regex}/${item.flags ?? ''}`;
-    };
-    const error = () => regexError() || props.error;
-
     function add() {
         const current = field();
         const value = text().trim();
         if (!current || !value) return;
-        if (current.kind === 'matcher-list' && regex()) {
-            try {
-                new RegExp(value);
-            } catch {
-                setRegexError('Enter a valid regular expression.');
-                return;
-            }
-            props.onChange({
-                ...current,
-                value: [...current.value, { __regex: value }],
-            });
-        } else if (current.kind === 'matcher-list') {
-            props.onChange({ ...current, value: [...current.value, value] });
-        } else {
-            props.onChange({ ...current, value: [...current.value, value] });
-        }
+        props.onChange({ ...current, value: [...current.value, value] });
         setText('');
-        setRegexError('');
     }
 
     function remove(index: number) {
         const current = field();
         if (!current) return;
-        if (current.kind === 'matcher-list') {
-            props.onChange({
-                ...current,
-                value: current.value.filter((_, itemIndex) => itemIndex !== index),
-            });
-            return;
-        }
         props.onChange({
             ...current,
             value: current.value.filter((_, itemIndex) => itemIndex !== index),
@@ -849,10 +816,9 @@ function ListField(props: FieldEditorProps) {
                             disabled={props.saving}
                             onClick={() => props.onOpen?.(field()!.key)}
                         >
-                            {field()!.value.slice(0, 2).map(display).join(', ') || 'None'}{' '}
-                            <span>›</span>
+                            {field()!.value.slice(0, 2).join(', ') || 'None'} <span>›</span>
                         </Button>
-                        <ValidationMessage field={field()!.key} error={error()} />
+                        <ValidationMessage field={field()!.key} error={props.error} />
                     </>
                 }
             >
@@ -861,11 +827,11 @@ function ListField(props: FieldEditorProps) {
                         <For each={field()!.value}>
                             {(item, index) => (
                                 <span>
-                                    {display(item)}
+                                    {item}
                                     <button
                                         type="button"
                                         disabled={props.saving}
-                                        aria-label={`Remove ${display(item)}`}
+                                        aria-label={`Remove ${item}`}
                                         onClick={() => remove(index())}
                                     >
                                         ×
@@ -879,12 +845,13 @@ function ListField(props: FieldEditorProps) {
                             value={text()}
                             placeholder="Add item"
                             aria-label={`Add item to ${titleFor(field()!.key)}`}
-                            aria-describedby={error() ? errorId(field()!.key, error()) : undefined}
-                            aria-invalid={error() ? 'true' : undefined}
+                            aria-describedby={
+                                props.error ? errorId(field()!.key, props.error) : undefined
+                            }
+                            aria-invalid={props.error ? 'true' : undefined}
                             disabled={props.saving}
                             onInput={(event) => {
                                 setText(event.currentTarget.value);
-                                setRegexError('');
                             }}
                             onKeyDown={(event) => {
                                 if (event.key === 'Enter') {
@@ -893,106 +860,13 @@ function ListField(props: FieldEditorProps) {
                                 }
                             }}
                         />
-                        <Show when={field()!.kind === 'matcher-list'}>
-                            <Button
-                                class={regex() ? 'button-primary' : ''}
-                                disabled={props.saving}
-                                aria-label={regex() ? 'Add regular expression' : 'Add plain text'}
-                                aria-pressed={regex() ? 'true' : 'false'}
-                                onClick={() => setRegex(!regex())}
-                            >
-                                .*
-                            </Button>
-                        </Show>
                         <Button class="button-primary" disabled={props.saving} onClick={add}>
                             Add
                         </Button>
                     </div>
-                    <ValidationMessage field={field()!.key} error={error()} />
+                    <ValidationMessage field={field()!.key} error={props.error} />
                 </div>
             </Show>
-        </Show>
-    );
-}
-
-function ObjectField(props: FieldEditorProps) {
-    const field = () => {
-        const value = props.field;
-        if (value.kind === 'object-list') return value;
-        return undefined;
-    };
-
-    function add() {
-        const current = field();
-        if (!current) return;
-        const value: Record<string, string> = {};
-        for (const key of current.keys) value[key] = '';
-        props.onChange({ ...current, value: [...current.value, value] });
-    }
-
-    return (
-        <Show when={field()}>
-            <div class="object-editor">
-                <For each={field()!.value} keyed={false}>
-                    {(item, index) => (
-                        <div class="object-row">
-                            <div>
-                                <For each={field()!.keys}>
-                                    {(key) => (
-                                        <input
-                                            aria-label={`${titleFor(
-                                                field()!.key,
-                                            )} item ${index + 1} ${key}`}
-                                            placeholder={key}
-                                            value={item()[key] ?? ''}
-                                            disabled={props.saving}
-                                            aria-describedby={errorId(field()!.key, props.error)}
-                                            aria-invalid={props.error ? 'true' : undefined}
-                                            onInput={(event) => {
-                                                const current = field();
-                                                if (!current) return;
-                                                props.onChange({
-                                                    ...current,
-                                                    value: current.value.map((entry, itemIndex) => {
-                                                        if (itemIndex === index) {
-                                                            return {
-                                                                ...entry,
-                                                                [key]: event.currentTarget.value,
-                                                            };
-                                                        }
-                                                        return entry;
-                                                    }),
-                                                });
-                                            }}
-                                        />
-                                    )}
-                                </For>
-                            </div>
-                            <Button
-                                aria-label={`Remove ${titleFor(field()!.key)} item ${index + 1}`}
-                                disabled={props.saving}
-                                onClick={() => {
-                                    const current = field();
-                                    if (current) {
-                                        props.onChange({
-                                            ...current,
-                                            value: current.value.filter(
-                                                (_, itemIndex) => itemIndex !== index,
-                                            ),
-                                        });
-                                    }
-                                }}
-                            >
-                                ×
-                            </Button>
-                        </div>
-                    )}
-                </For>
-                <Button class="button-plain" disabled={props.saving} onClick={add}>
-                    + Add item
-                </Button>
-                <ValidationMessage field={field()!.key} error={props.error} />
-            </div>
         </Show>
     );
 }
