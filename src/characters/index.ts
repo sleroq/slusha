@@ -55,10 +55,6 @@ const cardSchema = z.object({
     mes_example: z.string().nullish(),
 });
 const cardResponseSchema = z.object({ data: cardSchema });
-const legacyCardSchema = cardSchema.extend({
-    id: z.number(),
-    post_history_instructions: z.string().nullish(),
-});
 
 export type Character = z.infer<typeof characterSchema>;
 
@@ -72,16 +68,6 @@ function cardFields(card: z.infer<typeof cardSchema>) {
         systemPrompt: card.system_prompt ?? '',
         exampleDialogue: card.mes_example ?? '',
     };
-}
-
-export function parseLegacyCharacter(payloadJson: string, namesJson: string): Character {
-    const card = legacyCardSchema.parse(JSON.parse(payloadJson));
-    return characterSchema.parse({
-        id: card.id,
-        ...cardFields(card),
-        postHistoryInstructions: card.post_history_instructions || undefined,
-        names: JSON.parse(namesJson),
-    });
 }
 
 export function characterInstructions(character: Character) {
