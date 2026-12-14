@@ -1,5 +1,4 @@
 import { resolve, sep } from 'node:path';
-import { Api } from 'grammy';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { createAgentSessions, PostgresStorage } from './agent';
@@ -18,7 +17,7 @@ import { createSandbox } from './sandbox';
 import { createSearch } from './search';
 import { createConfigHandler, createSettings } from './settings';
 import { createIngestion } from './telegram/ingestion';
-import { pollingApi } from './telegram/api';
+import { createTelegramApi, pollingApi } from './telegram/api';
 import { createTelegramTyping } from './telegram/typing';
 import { startTelemetry } from './telemetry';
 
@@ -49,7 +48,7 @@ const sandbox = createSandbox({ db });
 if (sandboxEnabled) await sandbox.recover();
 
 const telegramApiRoot = process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org';
-const api = new Api(botToken, { apiRoot: telegramApiRoot });
+const api = createTelegramApi(botToken, telegramApiRoot);
 const me = await api.getMe();
 void Promise.all([
     api.setMyCommands([
