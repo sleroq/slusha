@@ -8,19 +8,25 @@ import type { ReminderActions } from './agent/reminders';
 import { loadBundledSkills } from './agent/skills';
 import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
+import { findBusinessChat, isBusinessChatId } from './bot/business';
 import { createAgentActions, createConversationHandler } from './bot/conversation';
-import { reminderSource } from './bot/events';
+import { readGroupTitle, reminderSource } from './bot/events';
+import { createMessageInspector } from './bot/media-inspection';
 import { readMemberActivity } from './bot/member-activity';
-import { pendingRuns, resumeRequest, startRecovery } from './bot/recovery';
+import { pendingRuns, resumeVisibleRequest, startRecovery } from './bot/recovery';
 import { createCharacters } from './characters';
 import { createNameGenerator } from './characters/generation';
 import { createDb } from './db/client';
 import { migrateDb } from './db/migrate';
+import { createLinkReader } from './link-reader/client';
 import { createSandbox } from './sandbox';
 import { createSearch } from './search';
 import { createConfigHandler, createSettings } from './settings';
+import { createStickerDescriber, createStickers } from './stickers';
 import { createIngestion } from './telegram/ingestion';
 import { createTelegramApi, pollingApi } from './telegram/api';
+import { createTelegramDelivery } from './telegram/delivery';
+import { createTelegramPreviews } from './telegram/previews';
 import { createTelegramTyping } from './telegram/typing';
 import { startTelemetry } from './telemetry';
 
@@ -40,6 +46,10 @@ function limit(name: string, min = 1) {
 }
 
 const botToken = required('BOT_TOKEN');
+const creatorIdValue = process.env.BOT_CREATOR_ID;
+if (creatorIdValue && !/^\d+$/.test(creatorIdValue))
+    throw new Error('BOT_CREATOR_ID must be a positive Telegram user ID');
+const creatorId = limit('BOT_CREATOR_ID');
 if (!process.env.OPENCODE_API_KEY && process.env.OPENCODE_TOKEN)
     process.env.OPENCODE_API_KEY = process.env.OPENCODE_TOKEN;
 required('OPENCODE_API_KEY');
@@ -157,15 +167,37 @@ const characters = createCharacters({
     db,
     generateNames: createNameGenerator({ models, settings, budgets }),
 });
+const delivery = createTelegramDelivery(db, api);
+const previews = createTelegramPreviews({ api, botToken, telegramApiRoot });
+const stickers = createStickers({
+    db,
+    api,
+    describe: createStickerDescriber({ models, settings, previews, budgets }),
+});
+await stickers.syncBuiltins();
 const typing = createTelegramTyping(api);
+const readerSocket = process.env.LINK_READER_SOCKET;
+const readPage = readerSocket ? createLinkReader(readerSocket) : undefined;
 const actions = createAgentActions({
     db,
     api,
+    delivery,
     typing,
     settings,
+    stickers,
+    readPage,
+    creatorId,
     async shell(key, command) {
         if (!sandboxEnabled) throw new Error('Sandbox is disabled');
-        const effective = await settings.resolve(key.chatId, 0);
+        let settingsChatId = key.chatId;
+        let settingsUserId = 0;
+        if (isBusinessChatId(key.chatId)) {
+            const business = await findBusinessChat(db, key.chatId);
+            if (!business) throw new Error('Business chat is unavailable');
+            settingsChatId = business.ownerChatId;
+            settingsUserId = business.ownerUserId;
+        }
+        const effective = await settings.resolve(settingsChatId, settingsUserId);
         if (!effective.shellEnabled) throw new Error('Shell is disabled in this chat');
         const result = await sandbox.execute({
             chatId: key.chatId,
@@ -183,8 +215,10 @@ const sessions = await createAgentSessions({
     models,
     skills: settings.skills,
     readAgentFile: (key) => sandbox.readAgentFile(key),
+    availableStickers: (key) => stickers.palette(key.chatId),
     actions: {
         ...actions,
+        inspectMessage: createMessageInspector({ db, previews }),
         search: createSearch(),
     },
     reminders: {
@@ -192,37 +226,50 @@ const sessions = await createAgentSessions({
         fire: async (...args) => (await reminderHandler.promise)(...args),
     },
     telemetry: tracing.telemetry,
-    recoverOnStartup: async (key) => {
-        if (!(await settings.isChatAllowed(key.chatId))) return undefined;
-        return resumeRequest(pending, key);
+    readGroupTitle: (chatId) => readGroupTitle(db, chatId),
+    recoverOnStartup: async (key, hasVisibleEvent) => {
+        let settingsChatId = key.chatId;
+        if (isBusinessChatId(key.chatId)) {
+            const business = await findBusinessChat(db, key.chatId);
+            if (!business?.isEnabled || !business.canReply) return undefined;
+            settingsChatId = business.ownerChatId;
+        }
+        if (!(await settings.isChatAllowed(settingsChatId))) return undefined;
+        return resumeVisibleRequest(db, pending, key, hasVisibleEvent);
     },
 });
 const recovery = startRecovery(sessions, budgets, pending);
 const processUpdate = createConversationHandler({
     db,
     api,
+    delivery,
+    previews,
     typing,
     botId: me.id,
     botUsername: me.username,
     botToken,
+    creatorId,
     telegramApiRoot,
     settings,
     sessions,
     budgets,
     characters,
+    stickers,
     imageModels,
     adminIds,
     groupReplyAgeMs,
+    linkReaderEnabled: readPage !== undefined,
     lookupTrace: tracing.lookupTrace,
     webAppUrl: process.env.WEB_APP_URL,
     resetFiles: (chatId) => sandbox.resetFiles({ chatId }),
-    waitForRecovery: (chatId) => recovery.waitForChat(chatId),
+    waitForRecovery: (chatId, topicId) => recovery.waitForChat(chatId, topicId),
 });
 reminderHandler.resolve(processUpdate.processReminder);
 const ingestion = createIngestion({
     db,
     processUpdate,
     api: pollingApi(api),
+    botUsername: me.username,
     onError: (error) => console.error('Telegram ingestion:', error),
 });
 const configHandler = createConfigHandler({
@@ -293,6 +340,7 @@ const server = Bun.serve({
 });
 
 await ingestion.start();
+const stopPendingReplies = processUpdate.startPendingReplies();
 const dayMs = 24 * 60 * 60 * 1000;
 let retaining: Promise<void> | undefined;
 const retentionTimer = setInterval(() => {
@@ -317,10 +365,13 @@ async function stop() {
     await retaining;
     await stopBackups();
     const stopped = ingestion.stop();
-    await sandbox.close();
+    const repliesStopped = stopPendingReplies();
     await sessions.close();
     await recovery.done;
     await stopped;
+    await repliesStopped;
+    await stickers.close();
+    await sandbox.close();
     await closeDb();
     await tracing.shutdown();
 }

@@ -8,7 +8,7 @@ import { conversations, events, optOuts } from '../db/schema';
 import { isSupportedLocale, t } from '../i18n';
 import type { Settings } from '../settings';
 import type { createCharacterHandler } from '../telegram/character';
-import type { createTelegramDelivery } from '../telegram/delivery';
+import { telegramThreadOptions, type createTelegramDelivery } from '../telegram/delivery';
 import type { TraceLookup } from '../telemetry/trace-url';
 import type { Budgets } from './budget';
 import { commandName, hiddenEditedMessage, messageText, type Event } from './events';
@@ -27,10 +27,16 @@ export type CommandHandlerDeps = {
     characters?: Characters;
     characterHandler: CharacterHandler;
     adminIds: readonly number[];
+    botUsername?: string;
     lookupTrace?: TraceLookup;
     webAppUrl?: string;
     resetFiles(chatId: number): Promise<void>;
     ensureCursor(key: AgentKey): Promise<typeof conversations.$inferSelect>;
+    resetConversation(
+        key: AgentKey,
+        generation: number,
+        eventId: number,
+    ): Promise<typeof conversations.$inferSelect>;
 };
 
 function budgetBar(locale: string, remaining: number | null) {
@@ -99,6 +105,7 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
     const { db, delivery, settings, sessions, budgets, characters, characterHandler } = deps;
 
     async function isAdmin(message: Message) {
+        if (message.sender_chat?.id === message.chat.id) return true;
         const userId = message.from?.id;
         if (!userId) return false;
         if (message.chat.type === 'private' || deps.adminIds.includes(userId)) return true;
@@ -114,7 +121,7 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
         if (message.chat.type !== 'private' && !(await settings.isChatAllowed(chatId))) return;
         const { locale } = await settings.resolve(chatId, userId);
         function send(text: string) {
-            return delivery.sendEphemeralReply(message, userId, text);
+            return delivery.sendPrivateReply(message, userId, text);
         }
 
         const reply = message.reply_to_message;
@@ -136,8 +143,8 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
             return;
         }
 
-        const pending = await send(t(locale, 'trace-pending'));
-        if (pending?.ephemeral_message_id === undefined) return;
+        const edit = await send(t(locale, 'trace-pending'));
+        if (!edit) return;
         for (const delay of [1000, 2000, 4000, 8000, 8000]) {
             await Bun.sleep(delay);
             result = await lookupTrace(traceId);
@@ -147,7 +154,7 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
             result.status === 'ready'
                 ? result.url
                 : t(locale, result.status === 'pending' ? 'trace-timeout' : 'trace-unavailable');
-        await delivery.editEphemeralReply(chatId, userId, pending.ephemeral_message_id, text);
+        await edit(text);
     }
 
     async function handleOptOut(
@@ -257,7 +264,12 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
             return;
         }
 
-        await characterHandler.current(key.chatId, userId, key.topicId);
+        await characterHandler.current(
+            key.chatId,
+            userId,
+            key.topicId,
+            message.is_topic_message === true,
+        );
     }
 
     async function handleSettingCommand(
@@ -343,38 +355,21 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
             .where(
                 and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)),
             );
-        await sessions.reset(key);
-        await sessions.mark(
-            key,
-            { generation: current.generation + 1, eventId: event.id },
-            `reset:${crypto.randomUUID()}`,
-        );
-        await db
-            .update(conversations)
-            .set({
-                contextEventId: event.id,
-                generation: current.generation + 1,
-                pendingRotation: false,
-                pendingReset: null,
-            })
-            .where(
-                and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)),
-            );
+        await deps.resetConversation(key, current.generation, event.id);
 
         await delivery.send(key.chatId, t(locale, 'session-reset'), topicOptions);
     }
 
     async function handleCommand(message: Message, event: Event) {
         const key = { chatId: event.chatId, topicId: event.topicId };
-        const name = commandName(message);
+        const name = commandName(message, deps.botUsername);
+        if (!name) return;
         const userId = message.from?.id;
         if (!userId) return;
 
         const resolved = await settings.resolve(key.chatId, userId);
         const locale = resolved.locale;
-        const topicOptions: SendOptions = key.topicId
-            ? { message_thread_id: key.topicId }
-            : undefined;
+        const topicOptions = telegramThreadOptions(key.topicId, message.is_topic_message === true);
 
         if (name === '/optout') {
             await handleOptOut(key, userId, event.updateId, locale, topicOptions);

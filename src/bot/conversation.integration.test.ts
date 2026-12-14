@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
     createModels,
     fauxAssistantMessage,
     fauxProvider,
+    fauxThinking,
     fauxToolCall,
     getCurrentSystemPrompt,
     getCurrentTools,
@@ -12,14 +14,26 @@ import {
 import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { Api } from 'grammy';
-import type { Update, User } from 'grammy/types';
+import type { BusinessConnection, ChatFullInfo, Update, User } from 'grammy/types';
 import postgres from 'postgres';
+import { z } from 'zod';
 import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import { createAgentSessions, PostgresStorage } from '../agent';
 import type { ReminderActions } from '../agent/reminders';
 import { createCharacters } from '../characters';
 import { createDb } from '../db/client';
-import { chats, conversations, events, updates, usage } from '../db/schema';
+import {
+    businessChats,
+    chats,
+    conversations,
+    events,
+    optOuts,
+    pendingChatReplies,
+    replyTraces,
+    updates,
+    usage,
+} from '../db/schema';
+import { createLinkReader } from '../link-reader/client';
 import { createSandbox } from '../sandbox';
 import { createSettings } from '../settings';
 import { createIngestion } from '../telegram/ingestion';
@@ -27,15 +41,19 @@ import { createTelegramTyping } from '../telegram/typing';
 import { startTelemetry } from '../telemetry';
 import { createBudgets, type BudgetLimits } from './budget';
 import { createAgentActions, createConversationHandler } from './conversation';
-import { reminderSource } from './events';
+import { readGroupTitle, reminderSource } from './events';
 import { pendingRuns, resumeRequest, startRecovery } from './recovery';
+import { recordReplyTraces } from './reply-traces';
 
 type TelegramFailures = {
     sendError?: { code: number; description: string; after?: number };
     memberError?: { code: number; description: string };
+    chatInfo?: (chatId: number) => ChatFullInfo | undefined;
     files?: string[];
     customEmojiRequests?: string[][];
     onChatAction?: (signal: AbortSignal) => Promise<void>;
+    onSendMessage?: () => void;
+    businessConnections?: Record<string, BusinessConnection>;
 };
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -79,6 +97,9 @@ async function appFixture(
     limits: BudgetLimits,
     contextWindow?: number,
     tracing?: Pick<ReturnType<typeof startTelemetry>, 'telemetry' | 'lookupTrace'>,
+    readPage?: ReturnType<typeof createLinkReader>,
+    creatorId?: number,
+    options: { chatReplyDelayMs?: number } = { chatReplyDelayMs: 0 },
 ) {
     if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
 
@@ -97,7 +118,17 @@ async function appFixture(
         });
         const sent: { chatId: number | string; text: string; options: object }[] = [];
         const editedEphemeral: { text: string }[] = [];
-        const chatActions: { chatId: number | string; action: string; options: object }[] = [];
+        const edited: Parameters<Api['raw']['editMessageText']>[0][] = [];
+        const chatActions: {
+            chatId: number | string;
+            action: string;
+            options: object;
+        }[] = [];
+        const readBusinessMessages: {
+            business_connection_id: string;
+            chat_id: number;
+            message_id: number;
+        }[] = [];
         const deleted: number[] = [];
         const leftChats: unknown[] = [];
         const resetChats: number[] = [];
@@ -137,6 +168,18 @@ async function appFixture(
                     });
                 }
 
+                if (request.url.endsWith('/getChat')) {
+                    const { chat_id: chatId } = await request.json();
+                    const result = telegram.chatInfo?.(chatId);
+                    return result
+                        ? Response.json({ ok: true, result })
+                        : Response.json({
+                              ok: false,
+                              error_code: 403,
+                              description: 'Chat not accessible',
+                          });
+                }
+
                 if (request.url.endsWith('/getChatMember')) {
                     if (telegram.memberError)
                         return Response.json({
@@ -144,7 +187,10 @@ async function appFixture(
                             error_code: telegram.memberError.code,
                             description: telegram.memberError.description,
                         });
-                    return Response.json({ ok: true, result: { status: 'member', user } });
+                    return Response.json({
+                        ok: true,
+                        result: { status: 'member', user },
+                    });
                 }
 
                 if (request.url.endsWith('/leaveChat')) {
@@ -169,10 +215,43 @@ async function appFixture(
                     return Response.json({ ok: true, result: true });
                 }
 
+                if (request.url.endsWith('/readBusinessMessage')) {
+                    readBusinessMessages.push(await request.json());
+                    return Response.json({ ok: true, result: true });
+                }
+
+                if (request.url.endsWith('/getBusinessConnection')) {
+                    const { business_connection_id: id } = await request.json();
+                    const found = telegram.businessConnections?.[id];
+                    if (!found)
+                        return Response.json({
+                            ok: false,
+                            error_code: 400,
+                            description: 'Bad Request: BUSINESS_CONNECTION_INVALID',
+                        });
+                    return Response.json({ ok: true, result: found });
+                }
+
+                if (request.url.endsWith('/editMessageText')) {
+                    const edit = await request.json();
+                    edited.push(edit);
+                    return Response.json({
+                        ok: true,
+                        result: message(edit.message_id, edit.text),
+                    });
+                }
+
                 if (!request.url.endsWith('/sendMessage'))
                     throw new Error('Unexpected Telegram request');
                 const { chat_id: chatId, text, ...options } = await request.json();
                 sent.push({ chatId, text, options });
+                telegram.onSendMessage?.();
+                if (chatId === privateChat.id && options.ephemeral_message_parameters)
+                    return Response.json({
+                        ok: false,
+                        error_code: 400,
+                        description: 'Bad Request: ephemeral send prohibited',
+                    });
                 const error = telegram.sendError;
                 if (error && sent.length > (error.after ?? 0))
                     return Response.json({
@@ -202,13 +281,18 @@ async function appFixture(
         faux.getModel().thinkingLevelMap = { high: 'high' };
         const models = createModels();
         models.setProvider(faux.provider);
-        const settings = createSettings(db, { models: ['test'], defaultModel: 'test' });
+        const settings = createSettings(db, {
+            models: ['test'],
+            defaultModel: 'test',
+        });
         const typing = createTelegramTyping(api);
         const actions = createAgentActions({
             db,
             api,
             typing,
             settings,
+            readPage,
+            creatorId,
             async shell(key, command) {
                 const result = await sandbox.execute({ chatId: key.chatId, command });
                 return `${result.stdout}\n${result.stderr}\nExit code: ${result.exitCode}`;
@@ -225,6 +309,7 @@ async function appFixture(
                 actions,
                 readAgentFile: (key) => sandbox.readAgentFile(key),
                 telemetry: tracing?.telemetry,
+                readGroupTitle: (chatId) => readGroupTitle(db, chatId),
                 reminders: {
                     source: (key) => reminderSource(db, settings, key),
                     fire: async (...args) => (await reminderHandler.promise)(...args),
@@ -243,7 +328,9 @@ async function appFixture(
             fetch: async (url) => {
                 if (url.hostname === 'gateway.chub.ai')
                     return Response.json({
-                        data: { nodes: [{ id: 12, name: 'Mira', fullPath: 'author/mira' }] },
+                        data: {
+                            nodes: [{ id: 12, name: 'Mira', fullPath: 'author/mira' }],
+                        },
                     });
                 return Response.json({
                     data: {
@@ -264,14 +351,17 @@ async function appFixture(
             botId: 99,
             botUsername: 'slusha_bot',
             botToken: 'test',
+            creatorId,
             settings,
             budgets,
+            chatReplyDelayMs: options.chatReplyDelayMs,
             async waitForRecovery(chatId: number) {
                 await recovery?.waitForChat(chatId);
             },
             imageModels: new Set(['test']),
             adminIds: [42],
             lookupTrace: tracing?.lookupTrace,
+            linkReaderEnabled: readPage !== undefined,
             async resetFiles(chatId: number) {
                 resetChats.push(chatId);
             },
@@ -287,7 +377,9 @@ async function appFixture(
             faux,
             sent,
             editedEphemeral,
+            edited,
             chatActions,
+            readBusinessMessages,
             deleted,
             leftChats,
             resetChats,
@@ -305,8 +397,10 @@ async function appFixture(
                 processUpdate = startHandler();
             },
             processUpdate: (...args: Parameters<typeof processUpdate>) => processUpdate(...args),
+            startPendingReplies: () => processUpdate.startPendingReplies(),
             actions,
             settings,
+            budgets,
             get sessions() {
                 return sessions!;
             },
@@ -358,29 +452,121 @@ function update(
 }
 
 test.skipIf(!databaseUrl)(
-    'persisted message reaches the agent and send_reply uses its Telegram reference',
+    'the character reminder stays inline after 70 Telegram messages and clears on rotation',
     async () => {
-        await withApp(async ({ db, faux, sent, processUpdate }) => {
+        await withApp(async (app) => {
+            const { faux, sent, settings, processUpdate } = app;
+            await settings.setOption({ scope: 'global' }, 'ai.contextRotationPercent', 100);
+            const transcript: Message[][] = [];
+            function capture() {
+                faux.setResponses([
+                    ({ messages }) => {
+                        transcript.push([...messages]);
+                        return fauxAssistantMessage([]);
+                    },
+                ]);
+            }
+            function reminderIndex(messages: Message[]) {
+                return messages.findIndex((message) => {
+                    if (message.role !== 'user' || typeof message.content === 'string')
+                        return false;
+                    const [block] = message.content;
+                    return (
+                        message.content.length === 1 &&
+                        block?.type === 'text' &&
+                        block.text === 'Character reminder'
+                    );
+                });
+            }
+
+            faux.setResponses([
+                fauxAssistantMessage(
+                    [fauxCodemodeCall('send_reply', { text: 'one bot message' })],
+                    {
+                        stopReason: 'toolUse',
+                    },
+                ),
+            ]);
+            await processUpdate(update(1, 'first message'));
+            for (let id = 2; id <= 68; id++) {
+                await processUpdate(update(id, `chat message ${id}`), { deferReply: true });
+            }
+            capture();
+            await processUpdate(update(69, 'seventieth message'));
+            expect(reminderIndex(transcript[0]!)).toBe(-1);
+
+            capture();
+            await processUpdate(update(70, 'first message after the reminder'));
+            const reminded = transcript[1]!;
+            expect(reminded[0]?.role).toBe('system');
+            expect(reminderIndex(reminded)).toBe(reminded.length - 2);
+            expect(JSON.stringify(reminded.at(-1))).toContain('first message after the reminder');
+
+            await app.reopen(async () => {});
+            capture();
+            await processUpdate(update(71, 'next message after restart'));
+            const resumed = transcript[2]!;
+            expect(reminderIndex(resumed)).toBe(reminded.length - 2);
+            expect(JSON.stringify(resumed).match(/Character reminder/g)).toHaveLength(1);
+
+            app.sessions.shouldRotate = async () => true;
+            capture();
+            await processUpdate(update(72, 'after rotation'));
+            expect(reminderIndex(transcript[3]!)).toBe(-1);
+            expect(sent.map((item) => item.text)).toEqual(['one bot message']);
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'send_reply paces a single reply and uses its Telegram reference',
+    async () => {
+        await withApp(async ({ db, faux, sent, telegram, processUpdate }) => {
             let context = '';
             let persisted = false;
+            let typingStartedAt = NaN;
+            let sentAt = NaN;
+
+            telegram.onChatAction = async () => {
+                typingStartedAt = performance.now();
+            };
+            telegram.onSendMessage = () => {
+                sentAt = performance.now();
+            };
             faux.setResponses([
                 async (input) => {
                     context = JSON.stringify(input.messages);
                     persisted =
                         (await db.select().from(events).where(eq(events.updateId, 1))).length === 1;
                     return fauxAssistantMessage(
-                        [fauxCodemodeCall('send_reply', { targetRef: 'm1', text: 'hello' })],
+                        [
+                            fauxCodemodeCall('send_reply', {
+                                targetRef: 'm1',
+                                text: 'hello',
+                            }),
+                        ],
                         { stopReason: 'toolUse' },
                     );
                 },
                 fauxAssistantMessage('done'),
             ]);
+
             await processUpdate(update(1, 'hello agent'));
+
+            expect(sentAt - typingStartedAt).toBeGreaterThanOrEqual(490);
             expect(persisted).toBe(true);
             expect(context).toContain('[m1] Alice: hello agent');
             expect(sent).toEqual([
-                { chatId: 42, text: 'hello', options: { reply_parameters: { message_id: 1 } } },
+                {
+                    chatId: 42,
+                    text: 'hello',
+                    options: {
+                        reply_parameters: { message_id: 1 },
+                        link_preview_options: { is_disabled: true },
+                    },
+                },
             ]);
+
             const rows = await db.select().from(events);
             expect(rows.map((row) => row.kind)).toEqual(['message', 'bot_message']);
             expect(rows[1]?.messageId).toBe(1001);
@@ -388,51 +574,510 @@ test.skipIf(!databaseUrl)(
     },
 );
 
-test.skipIf(!databaseUrl)('send_reply can mix replies and plain posts in a topic', async () => {
-    await withApp(async ({ db, faux, sent, processUpdate }) => {
-        faux.setResponses([
-            fauxAssistantMessage(
-                [
-                    fauxToolCall('codemode', {
-                        code: `
-                            await tools.send_reply({ targetRef: 'm1', text: 'First' });
-                            await tools.send_reply({ text: 'Second' });
-                        `,
-                    }),
-                ],
-                { stopReason: 'toolUse' },
-            ),
-            fauxAssistantMessage('done'),
-        ]);
+test.skipIf(!databaseUrl)(
+    'repairs a text-only group mention reply and respects silence',
+    async () => {
+        await withApp(async ({ faux, sent, processUpdate, settings }) => {
+            faux.setResponses([
+                fauxAssistantMessage('Hello from the group.'),
+                (context) => {
+                    expect(JSON.stringify(context.messages.at(-1))).toContain(
+                        'Your answer was not sent to Telegram',
+                    );
+                    return fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('send_reply', {
+                                targetRef: 'm1',
+                                text: 'Hello from the group.',
+                            }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                fauxAssistantMessage('Hello from the group.'),
+            ]);
+            await processUpdate(update(1, '@slusha_bot hello', group));
+            expect(sent).toEqual([
+                {
+                    chatId: group.id,
+                    text: 'Hello from the group.',
+                    options: {
+                        reply_parameters: { message_id: 1 },
+                        link_preview_options: { is_disabled: true },
+                    },
+                },
+            ]);
+            expect(faux.state.callCount).toBe(2);
 
+            faux.setResponses([fauxAssistantMessage([])]);
+            await processUpdate(update(2, '@slusha_bot stay silent', group));
+            expect(sent).toHaveLength(1);
+            expect(faux.state.callCount).toBe(3);
+
+            faux.setResponses([
+                fauxAssistantMessage('An unsent answer.'),
+                fauxAssistantMessage('Still unsent.'),
+            ]);
+            await processUpdate(update(3, '@slusha_bot another question', group));
+            expect(sent).toHaveLength(1);
+            expect(faux.state.callCount).toBe(5);
+
+            faux.setResponses([
+                ({ messages }) => {
+                    expect(getCurrentSystemPrompt(messages)).toContain('tools.skip({})');
+                    return fauxAssistantMessage([fauxCodemodeCall('skip', {})], {
+                        stopReason: 'toolUse',
+                    });
+                },
+            ]);
+            await processUpdate(update(4, '@slusha_bot no need to reply', group));
+            expect(sent).toHaveLength(1);
+            expect(faux.state.callCount).toBe(6);
+
+            const target = { scope: 'chat', chatId: group.id } as const;
+            await settings.setOption(target, 'tendToReply', ['keyword']);
+            await settings.setOption(target, 'tendToReplyProbability', 100);
+            faux.setResponses([fauxAssistantMessage('No reply needed.')]);
+            await processUpdate(update(5, 'keyword in an ordinary conversation', group));
+            expect(faux.state.callCount).toBe(7);
+            expect(sent).toHaveLength(1);
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)('replies to anonymous group mentions but not to other bots', async () => {
+    await withApp(async ({ faux, sent, processUpdate }) => {
         await processUpdate({
             update_id: 1,
             message: {
-                ...message(1, '@slusha_bot', group),
-                is_topic_message: true,
+                ...message(1, 'Слюша проверка', group),
+                from: { id: 100, is_bot: true, first_name: 'Other bot' },
                 message_thread_id: 7,
             },
         });
+        expect(faux.state.callCount).toBe(0);
 
+        faux.setResponses([
+            fauxAssistantMessage(
+                [fauxCodemodeCall('send_reply', { targetRef: 'm2', text: 'На связи' })],
+                { stopReason: 'toolUse' },
+            ),
+        ]);
+        await processUpdate({
+            update_id: 2,
+            message: {
+                ...message(2, 'Слюша проверка', group),
+                from: {
+                    id: 1087968824,
+                    is_bot: true,
+                    first_name: 'Group',
+                    username: 'GroupAnonymousBot',
+                },
+                sender_chat: group,
+                message_thread_id: 7,
+            },
+        });
         expect(sent).toEqual([
             {
                 chatId: group.id,
-                text: 'First',
-                options: { message_thread_id: 7, reply_parameters: { message_id: 1 } },
+                text: 'На связи',
+                options: {
+                    reply_parameters: { message_id: 2 },
+                    link_preview_options: { is_disabled: true },
+                },
             },
-            { chatId: group.id, text: 'Second', options: { message_thread_id: 7 } },
-        ]);
-        const rows = await db
-            .select({ chatId: events.chatId, topicId: events.topicId, messageId: events.messageId })
-            .from(events)
-            .where(eq(events.kind, 'bot_message'))
-            .orderBy(events.messageId);
-        expect(rows).toEqual([
-            { chatId: group.id, topicId: 7, messageId: 1001 },
-            { chatId: group.id, topicId: 7, messageId: 1002 },
         ]);
     });
 });
+
+test.skipIf(!databaseUrl)(
+    'regular replies debounce the same sender and retain the triggering route',
+    async () => {
+        const app = await appFixture({}, undefined, undefined, undefined, undefined, {});
+        try {
+            await app.db.insert(chats).values({ id: user.id, type: 'private', info: {} });
+            const forum = { ...group, is_forum: true as const };
+            function send(id: number, text: string, topic: number, from: User = user) {
+                return app.processUpdate({
+                    update_id: id,
+                    message: {
+                        ...message(id, text, forum),
+                        from,
+                        message_thread_id: topic,
+                        is_topic_message: true,
+                    },
+                });
+            }
+            async function pending() {
+                return app.db.select().from(pendingChatReplies);
+            }
+            const before = Date.now();
+            await send(1, '@slusha_bot reply to me privately', 1);
+            const first = (await pending())[0]!;
+            expect(first.dueAt.getTime()).toBeGreaterThanOrEqual(before + 10_000);
+            expect(first.dueAt.getTime()).toBeLessThanOrEqual(Date.now() + 10_000);
+            expect(first.triggerEventId).toBe(first.eventId);
+
+            await app.db.update(pendingChatReplies).set({ dueAt: new Date(0) });
+            await send(2, 'Here are the details', 1);
+            const followup = (await pending())[0]!;
+            expect(followup.triggerEventId).toBe(first.triggerEventId);
+            expect(followup.eventId).not.toBe(first.eventId);
+            expect(followup.dueAt.getTime()).toBeGreaterThan(Date.now() + 9_000);
+
+            await send(3, 'Another person', 1, { id: 43, is_bot: false, first_name: 'Bob' });
+            expect((await pending())[0]!.dueAt).toEqual(followup.dueAt);
+            await send(4, '@slusha_bot separate topic', 2);
+            expect(await pending()).toHaveLength(2);
+            expect((await pending()).find((row) => row.topicId === 1)!.dueAt).toEqual(
+                followup.dueAt,
+            );
+            app.faux.setResponses([
+                (context) => {
+                    const content = JSON.stringify(context.messages);
+                    expect(content).toContain('@slusha_bot reply to me privately');
+                    expect(content).toContain('Here are the details');
+                    return fauxAssistantMessage(
+                        [fauxCodemodeCall('send_reply', { text: 'Private answer' })],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                fauxAssistantMessage('done'),
+            ]);
+            await app.db
+                .update(pendingChatReplies)
+                .set({ dueAt: new Date(0) })
+                .where(eq(pendingChatReplies.topicId, 1));
+            const stop = app.startPendingReplies();
+            try {
+                const deadline = Date.now() + 5000;
+                while (
+                    !app.sent.some((item) => item.text === 'Private answer') ||
+                    (await pending()).some((row) => row.topicId === 1)
+                ) {
+                    if (Date.now() > deadline)
+                        throw new Error('Timed out waiting for pending reply');
+                    await Bun.sleep(20);
+                }
+                expect(app.sent.at(-1)).toMatchObject({ chatId: user.id, text: 'Private answer' });
+                expect((await pending()).map((row) => row.topicId)).toEqual([2]);
+            } finally {
+                await stop();
+            }
+        } finally {
+            await app.close();
+        }
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'private replies wait once and active follow-ups run immediately',
+    async () => {
+        const app = await appFixture({}, undefined, undefined, undefined, undefined, {});
+        try {
+            await app.processUpdate(update(1, 'First message'));
+            const [first] = await app.db.select().from(pendingChatReplies);
+            expect(first!.dueAt.getTime() - Date.now()).toBeGreaterThan(9_000);
+
+            await app.db.update(pendingChatReplies).set({ dueAt: new Date(0) });
+            await app.processUpdate(update(2, 'More detail'));
+            const [next] = await app.db.select().from(pendingChatReplies);
+            expect(next!.triggerEventId).toBe(first!.triggerEventId);
+            expect(next!.eventId).not.toBe(first!.eventId);
+            expect(next!.dueAt.getTime() - Date.now()).toBeGreaterThan(9_000);
+
+            app.faux.setResponses([
+                (context) => {
+                    const content = JSON.stringify(context.messages);
+                    expect(content).toContain('First message');
+                    expect(content).toContain('More detail');
+                    return fauxAssistantMessage(
+                        [fauxCodemodeCall('send_reply', { text: 'First answer' })],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+                fauxAssistantMessage('done'),
+            ]);
+            await app.db.update(pendingChatReplies).set({ dueAt: new Date(0) });
+            const stop = app.startPendingReplies();
+            try {
+                const deadline = Date.now() + 5000;
+                while (
+                    !app.sent.some((item) => item.text === 'First answer') ||
+                    (await app.db.select().from(pendingChatReplies)).length > 0
+                ) {
+                    if (Date.now() > deadline)
+                        throw new Error('Timed out waiting for pending reply');
+                    await Bun.sleep(20);
+                }
+                await stop();
+                app.faux.setResponses([
+                    fauxAssistantMessage(
+                        [fauxCodemodeCall('send_reply', { text: 'Follow-up answer' })],
+                        { stopReason: 'toolUse' },
+                    ),
+                    fauxAssistantMessage('done'),
+                ]);
+                await app.processUpdate(update(3, 'Active follow-up'));
+                expect(app.sent.at(-1)?.text).toBe('Follow-up answer');
+                expect(await app.db.select().from(pendingChatReplies)).toHaveLength(0);
+
+                await app.db
+                    .update(events)
+                    .set({ occurredAt: new Date(Date.now() - 601_000) })
+                    .where(eq(events.kind, 'bot_message'));
+                await app.processUpdate(update(4, 'Back after a break'));
+                const [stale] = await app.db.select().from(pendingChatReplies);
+                expect(stale!.dueAt.getTime() - Date.now()).toBeGreaterThan(9_000);
+            } finally {
+                await stop();
+            }
+        } finally {
+            await app.close();
+        }
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'read_link supports pagination and recovers when the summary was not sent to Telegram',
+    async () => {
+        const directory = await mkdtemp('/tmp/slusha-reader-');
+        const socket = join(directory, 'reader.sock');
+        const url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+        const requests: {
+            url: string;
+            offset?: number;
+            maxChars?: number;
+            chatId?: string;
+        }[] = [];
+
+        const server = Bun.serve({
+            unix: socket,
+            async fetch(request) {
+                expect(request.method).toBe('POST');
+                expect(new URL(request.url).pathname).toBe('/read');
+                const body = z
+                    .object({
+                        url: z.string(),
+                        offset: z.number().optional(),
+                        maxChars: z.number().optional(),
+                        chatId: z.string().optional(),
+                    })
+                    .parse(await request.json());
+                requests.push(body);
+                const full = 'First part of transcript. Second part of transcript.';
+                const offset = body.offset ?? 0;
+                const chunk = offset === 0 ? full.slice(0, 25) : full.slice(offset);
+                return Response.json({
+                    url,
+                    title: 'Video',
+                    text: chunk,
+                    offset,
+                    totalChars: full.length,
+                    nextOffset: offset + chunk.length < full.length ? offset + chunk.length : null,
+                });
+            },
+        });
+
+        try {
+            const app = await appFixture({}, undefined, undefined, createLinkReader(socket));
+            try {
+                const text = 'о чём этот ролик?';
+                app.faux.setResponses([
+                    (context) => {
+                        const ref = /"ref":"(link\d+_1)"/.exec(
+                            context.messages
+                                .flatMap((message) =>
+                                    Array.isArray(message.content)
+                                        ? message.content.flatMap((block) =>
+                                              block.type === 'text' ? [block.text] : [],
+                                          )
+                                        : [],
+                                )
+                                .join('\n'),
+                        )?.[1];
+                        if (!ref) throw new Error('Missing link reference');
+                        return fauxAssistantMessage(
+                            [
+                                fauxToolCall('codemode', {
+                                    code: `
+                                    let failure;
+                                    try {
+                                        await tools.read_link({ linkRef: 'https://example.com' });
+                                    } catch (error) {
+                                        failure = String(error);
+                                    }
+                                    const first = JSON.parse(await tools.read_link({ linkRef: '${ref}' }));
+                                    const rest = JSON.parse(await tools.read_link({ linkRef: '${ref}', offset: first.nextOffset }));
+                                    return [failure, first.text + rest.text];
+                                `,
+                                }),
+                            ],
+                            { stopReason: 'toolUse' },
+                        );
+                    },
+                    (context) => {
+                        const result = JSON.stringify(context.messages.at(-1));
+                        expect(result).toContain('No such link in the current request');
+                        expect(result).toContain(
+                            'First part of transcript. Second part of transcript.',
+                        );
+                        return fauxAssistantMessage('The video is about focus.');
+                    },
+                    (context) => {
+                        expect(JSON.stringify(context.messages.at(-1))).toContain(
+                            'Your answer was not sent to Telegram',
+                        );
+                        return fauxAssistantMessage(
+                            [
+                                fauxCodemodeCall('send_reply', {
+                                    text: 'The video is about focus.',
+                                    targetRef: 'm1',
+                                }),
+                            ],
+                            { stopReason: 'toolUse' },
+                        );
+                    },
+                    fauxAssistantMessage('done'),
+                ]);
+                await app.processUpdate({
+                    update_id: 1,
+                    message: {
+                        ...message(1, `@slusha_bot ${text}`, group),
+                        entities: [{ type: 'text_link', offset: 23, length: 5, url }],
+                    },
+                });
+
+                app.faux.setResponses([
+                    fauxAssistantMessage([fauxCodemodeCall('read_link', { linkRef: 'link1_1' })], {
+                        stopReason: 'toolUse',
+                    }),
+                    (context) => {
+                        expect(JSON.stringify(context.messages.at(-1))).toContain(
+                            'No such link in the current request',
+                        );
+                        return fauxAssistantMessage([]);
+                    },
+                ]);
+                await app.processUpdate(update(2, 'Hello again'));
+                app.faux.setResponses([
+                    (context) => {
+                        const ref = /"ref":"(link\d+_1)"/.exec(
+                            JSON.stringify(context.messages.at(-1)?.content).replaceAll('\\"', '"'),
+                        )?.[1];
+                        if (!ref) throw new Error('Missing follow-up link reference');
+                        return fauxAssistantMessage(
+                            [fauxCodemodeCall('read_link', { linkRef: ref })],
+                            {
+                                stopReason: 'toolUse',
+                            },
+                        );
+                    },
+                    fauxAssistantMessage([]),
+                ]);
+                await app.processUpdate(update(3, '@slusha_bot summarize that', group));
+                expect(app.sent).toEqual([
+                    {
+                        chatId: group.id,
+                        text: 'The video is about focus.',
+                        options: {
+                            reply_parameters: { message_id: 1 },
+                            link_preview_options: { is_disabled: true },
+                        },
+                    },
+                ]);
+                expect(requests).toEqual([
+                    { url, chatId: String(group.id) },
+                    { url, offset: 25, chatId: String(group.id) },
+                    { url, chatId: String(group.id) },
+                ]);
+            } finally {
+                await app.close();
+            }
+        } finally {
+            await server.stop(true);
+            await rm(directory, { force: true, recursive: true });
+        }
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'send_reply paces replies and plain posts in a topic at 120 wpm',
+    async () => {
+        await withApp(async ({ db, faux, sent, chatActions, telegram, processUpdate }) => {
+            const sendTimes: number[] = [];
+            telegram.onSendMessage = () => {
+                sendTimes.push(performance.now());
+            };
+            faux.setResponses([
+                fauxAssistantMessage(
+                    [
+                        fauxToolCall('codemode', {
+                            code: `
+                            await tools.send_reply({ targetRef: 'm1', text: 'First' });
+                            await tools.send_reply({ text: 'Second message' });
+                        `,
+                        }),
+                    ],
+                    { stopReason: 'toolUse' },
+                ),
+                fauxAssistantMessage('done'),
+            ]);
+
+            await processUpdate({
+                update_id: 1,
+                message: {
+                    ...message(1, '@slusha_bot', group),
+                    is_topic_message: true,
+                    message_thread_id: 7,
+                },
+            });
+
+            expect(sent).toEqual([
+                {
+                    chatId: group.id,
+                    text: 'First',
+                    options: {
+                        message_thread_id: 7,
+                        reply_parameters: { message_id: 1 },
+                        link_preview_options: { is_disabled: true },
+                    },
+                },
+                {
+                    chatId: group.id,
+                    text: 'Second message',
+                    options: { message_thread_id: 7, link_preview_options: { is_disabled: true } },
+                },
+            ]);
+            expect(sendTimes[1]! - sendTimes[0]!).toBeGreaterThanOrEqual(990);
+            expect(chatActions).toEqual([
+                {
+                    chatId: group.id,
+                    action: 'typing',
+                    options: { message_thread_id: 7 },
+                },
+                {
+                    chatId: group.id,
+                    action: 'typing',
+                    options: { message_thread_id: 7 },
+                },
+            ]);
+            const rows = await db
+                .select({
+                    chatId: events.chatId,
+                    topicId: events.topicId,
+                    messageId: events.messageId,
+                })
+                .from(events)
+                .where(eq(events.kind, 'bot_message'))
+                .orderBy(events.messageId);
+            expect(rows).toEqual([
+                { chatId: group.id, topicId: 7, messageId: 1001 },
+                { chatId: group.id, topicId: 7, messageId: 1002 },
+            ]);
+        });
+    },
+);
 
 test.skipIf(!databaseUrl)('leave_chat leaves only the current group or supergroup', async () => {
     await withApp(async ({ faux, leftChats, processUpdate }) => {
@@ -443,7 +1088,10 @@ test.skipIf(!databaseUrl)('leave_chat leaves only the current group or supergrou
                 }),
                 ({ messages }) => {
                     const result = messages.at(-1);
-                    expect(result).toMatchObject({ role: 'toolResult', isError: false });
+                    expect(result).toMatchObject({
+                        role: 'toolResult',
+                        isError: false,
+                    });
                     expect(JSON.stringify(result?.content)).toContain(expected);
                     return fauxAssistantMessage('done');
                 },
@@ -518,31 +1166,58 @@ test.skipIf(!databaseUrl)('the agent can edit its automatically loaded agent.md'
     });
 });
 
-test.skipIf(!databaseUrl)('sends Markdown replies as Telegram entities', async () => {
+test.skipIf(!databaseUrl)('sends Markdown replies with link previews only on request', async () => {
     await withApp(async ({ faux, sent, processUpdate }) => {
+        const markdown =
+            '🧪 **Results**: use `x_y` ([docs](https://example.com)).\nUnclosed **bold';
         faux.setResponses([
             fauxAssistantMessage(
                 [
-                    fauxCodemodeCall('send_reply', {
-                        targetRef: 'm1',
-                        text: '🧪 **Results**: use `x_y` ([docs](https://example.com)).\nUnclosed **bold',
+                    fauxToolCall('codemode', {
+                        code: `
+                            await tools.send_reply({ targetRef: 'm1', text: ${JSON.stringify(markdown)} });
+                            await tools.send_reply({ text: '[More docs](https://example.com/more)', linkPreview: true });
+                        `,
                     }),
                 ],
                 { stopReason: 'toolUse' },
             ),
             fauxAssistantMessage('done'),
         ]);
+
         await processUpdate(update(1, 'show the results'));
+
         expect(sent).toEqual([
             {
                 chatId: 42,
                 text: '🧪 Results: use x_y (docs).\nUnclosed **bold',
                 options: {
                     reply_parameters: { message_id: 1 },
+                    link_preview_options: { is_disabled: true },
                     entities: [
                         { type: 'bold', offset: 3, length: 7 },
                         { type: 'code', offset: 16, length: 3 },
-                        { type: 'text_link', offset: 21, length: 4, url: 'https://example.com' },
+                        {
+                            type: 'text_link',
+                            offset: 21,
+                            length: 4,
+                            url: 'https://example.com',
+                        },
+                    ],
+                },
+            },
+            {
+                chatId: 42,
+                text: 'More docs',
+                options: {
+                    link_preview_options: { is_disabled: false },
+                    entities: [
+                        {
+                            type: 'text_link',
+                            offset: 0,
+                            length: 9,
+                            url: 'https://example.com/more',
+                        },
                     ],
                 },
             },
@@ -608,6 +1283,71 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
+    'forum posts omit implicit replies to the topic root in model input and history',
+    async () => {
+        await withApp(async ({ actions, faux, processUpdate, settings }) => {
+            await settings.setOption(
+                { scope: 'chat', chatId: group.id },
+                'randomReplyProbability',
+                0,
+            );
+            const forum = { ...group, is_forum: true } as const;
+            const topic = { is_topic_message: true, message_thread_id: 7 } as const;
+            const root = {
+                ...message(7, '', forum),
+                ...topic,
+                forum_topic_created: { name: 'Trainings', icon_color: 0x6fb9f0 },
+                reply_to_message: undefined,
+            };
+            const post = {
+                ...message(8, 'Practice starts at six', forum),
+                ...topic,
+                reply_to_message: undefined,
+            };
+            await processUpdate({
+                update_id: 8,
+                message: { ...post, reply_to_message: root },
+            });
+            await processUpdate({
+                update_id: 9,
+                message: {
+                    ...message(9, 'Topic quote', forum),
+                    ...topic,
+                    reply_to_message: root,
+                    quote: { text: 'Trainings', position: 0, is_manual: true },
+                },
+            });
+
+            let modelInput = '';
+            faux.setResponses([
+                (input) => {
+                    modelInput = JSON.stringify(input.messages);
+                    return fauxAssistantMessage('done');
+                },
+            ]);
+            await processUpdate({
+                update_id: 10,
+                message: {
+                    ...message(10, 'Slusha, what time?', forum),
+                    ...topic,
+                    reply_to_message: post,
+                },
+            });
+
+            const history = await actions.history!({ chatId: forum.id, topicId: 7 }, {});
+            for (const transcript of [modelInput, history]) {
+                expect(transcript).toContain('[m8] Alice: Practice starts at six');
+                expect(transcript).toContain('[m9] Alice (reply to m7): Topic quote');
+                expect(transcript).toContain('Selected quote: **Trainings**');
+                expect(transcript).toContain('[m10] Alice (reply to m8): Slusha, what time?');
+                expect(transcript).toContain('Reply context [m8] Alice: Practice starts at six');
+                expect(transcript.match(/Reply context \[m7\]/g)).toHaveLength(1);
+            }
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
     'group DM requests reply only to the sender, using group context',
     async () => {
         await withApp(async ({ db, faux, sent, chatActions, telegram, processUpdate }) => {
@@ -619,7 +1359,10 @@ test.skipIf(!databaseUrl)(
             sent.length = 0;
             const topic = { is_topic_message: true, message_thread_id: 7 } as const;
             await processUpdate(
-                { update_id: 3, message: { ...message(3, groupText, group), ...topic } },
+                {
+                    update_id: 3,
+                    message: { ...message(3, groupText, group), ...topic },
+                },
                 { deferReply: true },
             );
 
@@ -651,7 +1394,11 @@ test.skipIf(!databaseUrl)(
             });
             expect(context).toContain(groupText);
             expect(sent).toEqual([
-                { chatId: user.id, text: 'One ticket covers both days.', options: {} },
+                {
+                    chatId: user.id,
+                    text: 'One ticket covers both days.',
+                    options: { link_preview_options: { is_disabled: true } },
+                },
             ]);
             expect(chatActions).toEqual([{ chatId: user.id, action: 'typing', options: {} }]);
             const replies = await db.select().from(events).where(eq(events.kind, 'bot_message'));
@@ -711,7 +1458,13 @@ test.skipIf(!databaseUrl)(
             await processUpdate(update(3, '/start'));
             sent.length = 0;
             await ask(4);
-            expect(sent).toEqual([{ chatId: user.id, text: 'Private answer', options: {} }]);
+            expect(sent).toEqual([
+                {
+                    chatId: user.id,
+                    text: 'Private answer',
+                    options: { link_preview_options: { is_disabled: true } },
+                },
+            ]);
 
             const firstChunk = 'A'.repeat(4096);
             const failedChunk = 'Undelivered private text';
@@ -733,6 +1486,101 @@ test.skipIf(!databaseUrl)(
             expect(groupHistory).not.toContain('Private answer');
             expect(groupHistory).not.toContain(firstChunk);
         });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'creator DMs use the fixed private chat without leaking to the source',
+    async () => {
+        const creator = { ...user, id: 43, first_name: 'Creator' };
+        const creatorChat = { ...privateChat, id: creator.id, first_name: creator.first_name };
+        const app = await appFixture({}, undefined, undefined, undefined, creator.id);
+        try {
+            await app.processUpdate({
+                update_id: 1,
+                message: { ...message(1, '/start', creatorChat), from: creator },
+            });
+            app.sent.length = 0;
+            await app.settings.setOption(
+                { scope: 'chat', chatId: group.id },
+                'randomReplyProbability',
+                0,
+            );
+            await app.settings.setOption(
+                { scope: 'chat', chatId: group.id },
+                'tendToReplyProbability',
+                0,
+            );
+            function sendCreator(text: string) {
+                app.faux.setResponses([
+                    ({ messages }) => {
+                        expect(getCurrentSystemPrompt(messages)).toContain('to: "creator"');
+                        return fauxAssistantMessage(
+                            [fauxCodemodeCall('send_dm', { to: 'creator', text })],
+                            { stopReason: 'toolUse' },
+                        );
+                    },
+                    fauxAssistantMessage('done'),
+                ]);
+            }
+            sendCreator('A bug report');
+            await app.processUpdate(
+                update(2, "tell you're creator this does not work privately", group),
+            );
+            expect(app.sent).toEqual([{ chatId: creator.id, text: 'A bug report', options: {} }]);
+            expect(await app.actions.history!({ chatId: creator.id, topicId: 0 }, {})).toContain(
+                'A bug report',
+            );
+            expect(await app.actions.history!({ chatId: group.id, topicId: 0 }, {})).not.toContain(
+                'A bug report',
+            );
+
+            sendCreator('Another report');
+            const other = { ...user, id: 44, first_name: 'Bob' };
+            await app.processUpdate({
+                update_id: 3,
+                message: {
+                    ...message(3, 'Please report this', { ...privateChat, id: other.id }),
+                    from: other,
+                },
+            });
+            expect(app.sent.at(-1)).toEqual({
+                chatId: creator.id,
+                text: 'Another report',
+                options: {},
+            });
+            expect(await app.actions.history!({ chatId: other.id, topicId: 0 }, {})).not.toContain(
+                'Another report',
+            );
+
+            app.telegram.sendError = {
+                code: 403,
+                description: 'Forbidden: bot was blocked by the user',
+            };
+            sendCreator('Undelivered report');
+            await app.processUpdate(update(4, 'tell your creator another bug', group));
+            expect(app.sent.at(-1)).toEqual({
+                chatId: creator.id,
+                text: 'Undelivered report',
+                options: {},
+            });
+            expect(app.sent.map(({ chatId }) => chatId)).toEqual([
+                creator.id,
+                creator.id,
+                creator.id,
+            ]);
+            expect(
+                await app.actions.history!({ chatId: creator.id, topicId: 0 }, {}),
+            ).not.toContain('Undelivered report');
+
+            const calls = app.faux.state.callCount;
+            await app.processUpdate(
+                update(5, 'tell your creator and reply to me privately', group),
+            );
+            expect(app.faux.state.callCount).toBe(calls);
+        } finally {
+            await app.close();
+        }
     },
 );
 
@@ -771,7 +1619,13 @@ test.skipIf(!databaseUrl)(
             ]);
             await processUpdate(update(3, 'Slusha, remind me about this tomorrow', group));
             expect(groupListing).toContain('now');
-            expect(sent).toEqual([{ chatId: user.id, text: 'I’ll remind you here.', options: {} }]);
+            expect(sent).toEqual([
+                {
+                    chatId: user.id,
+                    text: 'I’ll remind you here.',
+                    options: { link_preview_options: { is_disabled: true } },
+                },
+            ]);
 
             let listing = '';
             let dmPrompt = '';
@@ -789,7 +1643,7 @@ test.skipIf(!databaseUrl)(
                 },
                 (input) => {
                     listing = JSON.stringify(input.messages.at(-1));
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
             await processUpdate(update(4, 'List my reminders'));
@@ -798,7 +1652,6 @@ test.skipIf(!databaseUrl)(
             expect(dmPrompt).not.toContain('tools.send_dm');
 
             let dueInput = '';
-            const answered = Promise.withResolvers<void>();
             faux.setResponses([
                 (input) => {
                     dueInput = JSON.stringify(input.messages.at(-1));
@@ -811,21 +1664,26 @@ test.skipIf(!databaseUrl)(
                         { stopReason: 'toolUse' },
                     );
                 },
-                () => {
-                    answered.resolve();
-                    return fauxAssistantMessage('done');
-                },
             ]);
             await reopen(async () => {
                 expect(Date.now()).toBeLessThan(deadline);
                 await Bun.sleep(deadline - Date.now() + 50);
             });
-            await answered.promise;
+            const deliveryDeadline = Date.now() + 5_000;
+            while (!sent.some(({ text }) => text.startsWith('Time to '))) {
+                if (Date.now() > deliveryDeadline)
+                    throw new Error('Timed out waiting for reminder delivery');
+                await Bun.sleep(10);
+            }
             expect(dueInput).toContain('Scheduled reminder triggered');
             expect(dueInput).toContain('Register for the workshop');
             expect(dueInput).not.toContain('sourceRef');
             expect(sent.slice(1)).toEqual([
-                { chatId: user.id, text: 'Time to register for the workshop!', options: {} },
+                {
+                    chatId: user.id,
+                    text: 'Time to register for the workshop!',
+                    options: { link_preview_options: { is_disabled: true } },
+                },
             ]);
             const triggers = await db.select().from(events).where(eq(events.kind, 'reminder'));
             expect(triggers.map(({ chatId, topicId }) => ({ chatId, topicId }))).toEqual([
@@ -849,10 +1707,10 @@ test.skipIf(!databaseUrl)(
                 },
             ]);
             await processUpdate(update(5, 'What was the reminder?'));
-            for (const text of ['I’ll remind you here.', 'Time to register for the workshop!']) {
-                expect(dmTranscript).toContain(text);
-                expect(dmHistory).toContain(text);
-            }
+            expect(dmTranscript).not.toContain('I’ll remind you here.');
+            expect(dmTranscript).toContain('Time to register for the workshop!');
+            expect(dmHistory).toContain('I’ll remind you here.');
+            expect(dmHistory).toContain('Time to register for the workshop!');
             expect(dmHistory).toContain('Previously triggered scheduled reminder');
         });
     },
@@ -883,12 +1741,12 @@ test.skipIf(!databaseUrl)(
                 ),
                 (input) => {
                     scheduled = JSON.stringify(input.messages);
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
                 fauxAssistantMessage([schedule('Take out the recycling', deadline - 100)], {
                     stopReason: 'toolUse',
                 }),
-                fauxAssistantMessage('done'),
+                fauxAssistantMessage([]),
             ]);
             await processUpdate(update(1, 'Remind me to water the plants'));
             await processUpdate(update(2, 'Remind me to take out the recycling'));
@@ -912,7 +1770,7 @@ test.skipIf(!databaseUrl)(
                 },
                 (input) => {
                     confirmation = JSON.stringify(input.messages.at(-1));
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
             await processUpdate(update(3, 'Cancel the recycling reminder'));
@@ -923,7 +1781,6 @@ test.skipIf(!databaseUrl)(
             expect(sent).toHaveLength(0);
 
             let dueInput = '';
-            const answered = Promise.withResolvers<void>();
             faux.setResponses([
                 (input) => {
                     dueInput = JSON.stringify(input.messages.at(-1));
@@ -937,16 +1794,17 @@ test.skipIf(!databaseUrl)(
                         { stopReason: 'toolUse' },
                     );
                 },
-                () => {
-                    answered.resolve();
-                    return fauxAssistantMessage('done');
-                },
             ]);
             await reopen(async () => {
                 expect(Date.now()).toBeLessThan(deadline);
                 await Bun.sleep(deadline - Date.now() + 50);
             });
-            await answered.promise;
+            const deliveryDeadline = Date.now() + 5_000;
+            while (!sent.some(({ text }) => text.startsWith('Time to '))) {
+                if (Date.now() > deliveryDeadline)
+                    throw new Error('Timed out waiting for reminder delivery');
+                await Bun.sleep(10);
+            }
             expect(dueInput).toContain(
                 'Scheduled reminder triggered (not a new Telegram message).',
             );
@@ -963,7 +1821,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
-    'Langfuse receives visible chat history and delivered replies but not opted-out messages',
+    'Langfuse receives the model transcript and delivered replies but not opted-out messages',
     async () => {
         const exports: string[] = [];
         const collector = Bun.serve({
@@ -980,6 +1838,7 @@ test.skipIf(!databaseUrl)(
             LANGFUSE_SECRET_KEY: 'test',
         });
 
+        const groupTitle = 'Project Слюша 🧪';
         const code = `await tools.send_reply({ targetRef: 'm6', text: 'delivered reply sentinel' });
 return ['raw codemode', 'result sentinel'].join(' ');`;
         try {
@@ -1022,12 +1881,15 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                     fauxAssistantMessage([fauxToolCall('codemode', { code })], {
                         stopReason: 'toolUse',
                     }),
-                    fauxAssistantMessage('final model text sentinel'),
+                    fauxAssistantMessage([
+                        fauxThinking('model reasoning sentinel'),
+                        { type: 'text', text: 'final model text sentinel' },
+                    ]),
                 ]);
                 await app.processUpdate({
                     update_id: 6,
                     message: {
-                        ...message(6, 'Slusha, can you reply?', group),
+                        ...message(6, 'Slusha, can you reply?', { ...group, title: groupTitle }),
                         from: bob,
                         // Ordinary replies can carry a thread ID without belonging to a forum topic.
                         message_thread_id: 40,
@@ -1046,7 +1908,11 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                             from: bob,
                             reply_to_message: undefined,
                         },
-                        quote: { text: 'pick', position: '🧪 pick or '.length, is_manual: true },
+                        quote: {
+                            text: 'pick',
+                            position: '🧪 pick or '.length,
+                            is_manual: true,
+                        },
                     },
                 });
                 expect(app.sent.at(-1)).toMatchObject({
@@ -1056,7 +1922,7 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                 expect(app.sent.at(-1)?.options).not.toHaveProperty('message_thread_id');
                 const history = await app.actions.history!({ chatId: group.id, topicId: 0 }, {});
                 expect(history).toContain(
-                    'Reply context [m40] Bob: 🧪 pick or **pick** this\n[Telegram attachment: video]',
+                    'Reply context [m40] Bob: 🧪 pick or **pick** this\n[Telegram attachment: video {"durationSeconds":1,"width":320,"height":180}]',
                 );
                 expect(history).not.toContain('opted-out sentinel');
             } finally {
@@ -1069,13 +1935,12 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
 
         const wire = exports.join('');
         expect(wire).toContain('visible history sentinel');
-        expect(wire).toContain('final model text sentinel');
+        expect(wire).not.toContain('final model text sentinel');
         expect(wire).toContain('delivered reply sentinel');
         expect(wire).not.toContain('opted-out sentinel');
-        expect(wire).not.toContain('system instruction sentinel');
+        expect(wire).toContain('system instruction sentinel');
         expect(wire).not.toContain('other topic sentinel');
         expect(wire).not.toContain('over-budget sentinel');
-        expect(wire).not.toContain('raw codemode result sentinel');
 
         const spans = exports.flatMap((body) =>
             JSON.parse(body).resourceSpans.flatMap((resource: any) =>
@@ -1087,17 +1952,34 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                 ?.value.stringValue;
         }
         const generations = spans.filter((span: any) => field(span, 'type') === 'generation');
-        expect(generations).toHaveLength(2);
+        expect(generations).toHaveLength(1);
+        for (const span of spans.filter((span: any) => span.traceId === generations[0].traceId)) {
+            const tags = span.attributes.find((item: any) => item.key === 'langfuse.trace.tags');
+            expect(tags?.value.arrayValue.values).toEqual([{ stringValue: groupTitle }]);
+        }
         const inputs = generations.map((span: any) => JSON.parse(field(span, 'input')!));
+        expect(inputs[0]).toContainEqual(
+            expect.objectContaining({
+                role: 'system',
+                content: expect.stringContaining('system instruction sentinel'),
+            }),
+        );
+        expect(inputs[0]).toContainEqual(
+            expect.objectContaining({
+                role: 'system',
+                tools_added: expect.arrayContaining([
+                    expect.objectContaining({ name: 'codemode' }),
+                ]),
+            }),
+        );
         expect(inputs[0]).toContainEqual({
             role: 'user',
             content: expect.stringContaining('visible history sentinel'),
         });
-        expect(inputs[1].slice(0, inputs[0].length)).toEqual(inputs[0]);
-        expect(JSON.parse(field(generations[0], 'input')!)).toContainEqual({
+        expect(inputs[0]).toContainEqual({
             role: 'user',
             content: expect.stringContaining(
-                'Reply context [m40] Bob: 🧪 pick or **pick** this\n[Telegram attachment: video]',
+                'Reply context [m40] Bob: 🧪 pick or **pick** this\n[Telegram attachment: video {"durationSeconds":1,"width":320,"height":180}]',
             ),
         });
         const delivery = spans.find(
@@ -1122,7 +2004,10 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
             toolCallId,
             status: 'ok',
             calls: [{ id: 1, name: 'send_reply', status: 'ok' }],
+            output: expect.stringContaining('raw codemode result sentinel'),
         });
+        expect(result.toolCallId).toEndWith('/c1');
+        expect(delivery.traceId).toBe(generations[0].traceId);
         expect(JSON.parse(field(generations[0], 'output')!)).toMatchObject([
             {
                 role: 'assistant',
@@ -1134,20 +2019,72 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                 ],
             },
         ]);
-        expect(JSON.parse(field(generations[1], 'output')!)).toEqual([
-            { role: 'assistant', content: 'final model text sentinel' },
-        ]);
-        expect(result.toolCallId).toEndWith('/c1');
-        expect(delivery.traceId).toBe(generations[0].traceId);
     },
 );
+
+test.skipIf(!databaseUrl)('replying with /trace in a DM edits the pending reply', async () => {
+    const traceId = 'a'.repeat(32);
+    const url = `https://langfuse.example/traces/${traceId}`;
+    let lookups = 0;
+    const app = await appFixture({}, undefined, {
+        telemetry: undefined,
+        async lookupTrace(id) {
+            expect(id).toBe(traceId);
+            return ++lookups === 1 ? { status: 'pending' } : { status: 'ready', url };
+        },
+    });
+
+    try {
+        await app.settings.setOption({ scope: 'chat', chatId: privateChat.id }, 'locale', 'en');
+        await recordReplyTraces(app.db, privateChat.id, [1000], traceId);
+
+        await app.processUpdate({
+            update_id: 1,
+            message: {
+                ...message(1, '/trace'),
+                reply_to_message: {
+                    ...message(1000, 'bot reply'),
+                    reply_to_message: undefined,
+                    from: { id: 99, is_bot: true, first_name: 'Slusha' },
+                },
+            },
+        });
+        expect(app.sent).toHaveLength(1);
+        expect(app.sent[0]).toMatchObject({
+            chatId: privateChat.id,
+            text: 'Waiting for Langfuse to receive the trace…',
+            options: {
+                reply_parameters: { message_id: 1 },
+                protect_content: true,
+                link_preview_options: { is_disabled: true },
+            },
+        });
+        expect(app.sent[0]?.options).not.toHaveProperty('ephemeral_message_parameters');
+
+        expect(app.edited).toEqual([
+            {
+                chat_id: privateChat.id,
+                message_id: 1001,
+                text: url,
+                link_preview_options: { is_disabled: true },
+            },
+        ]);
+        expect(app.editedEphemeral).toHaveLength(0);
+    } finally {
+        await app.close();
+    }
+});
 
 test.skipIf(!databaseUrl)(
     'replying with /trace sends only the bot admin an ephemeral exact trace',
     async () => {
         const requests: string[] = [];
         let projectRequests = 0;
-        const observations: { traceId: string | null; type: string | null; at: number }[] = [];
+        const observations: {
+            traceId: string | null;
+            type: string | null;
+            at: number;
+        }[] = [];
         const collector = Bun.serve({
             hostname: '127.0.0.1',
             port: 0,
@@ -1320,26 +2257,37 @@ test.skipIf(!databaseUrl)(
             await collector.stop();
         }
 
-        const spans = requests.flatMap((body) =>
+        type TraceSpan = {
+            name: string;
+            traceId: string;
+            attributes: { key: string; value: { stringValue?: string } }[];
+        };
+        const spans: TraceSpan[] = requests.flatMap((body) =>
             JSON.parse(body).resourceSpans.flatMap((resource: any) =>
                 resource.scopeSpans.flatMap((scope: any) => scope.spans),
             ),
         );
         const success = spans.find(
-            (span: any) =>
-                span.name === 'pi.durable.phase' &&
-                JSON.stringify(span.attributes).includes('reply to inspect'),
+            (span) =>
+                span.name === 'pi.ai.request' &&
+                JSON.stringify(span.attributes).includes('Slusha, request 1'),
         );
         const failure = spans.find(
-            (span: any) =>
+            (span) =>
                 span.name === 'pi.ai.request' &&
                 span.attributes.some(
-                    (attribute: any) =>
+                    (attribute) =>
                         attribute.key === 'stop' && attribute.value.stringValue === 'error',
                 ),
         );
-        expect(success?.traceId).toBeDefined();
-        expect(failure?.traceId).toBeDefined();
+        if (!success || !failure) throw new Error('Missing generation trace');
+        expect(
+            spans.some(
+                (span) =>
+                    span.name === 'pi.durable.phase' &&
+                    JSON.stringify(span.attributes).includes('Slusha, request 1'),
+            ),
+        ).toBe(false);
         expect(failure.traceId).not.toBe(success.traceId);
         const tracesUrl = `${collector.url.origin}/project/project-id/traces`;
         expect(links).toEqual([
@@ -1358,7 +2306,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses(
                 [1, 2].map(() => (_context, options) => {
                     levels.push(options?.reasoning);
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 }),
             );
             const target = { scope: 'user', userId: user.id } as const;
@@ -1413,7 +2361,12 @@ test.skipIf(!databaseUrl)(
             };
             faux.setResponses([
                 fauxAssistantMessage(
-                    [fauxCodemodeCall('send_reply', { targetRef: 'm1', text: 'first reply' })],
+                    [
+                        fauxCodemodeCall('send_reply', {
+                            targetRef: 'm1',
+                            text: 'first reply',
+                        }),
+                    ],
                     { stopReason: 'toolUse' },
                 ),
                 fauxAssistantMessage('done'),
@@ -1446,6 +2399,7 @@ test.skipIf(!databaseUrl)(
                 await done(1);
                 expect((await db.select().from(chats))[0]?.sendBlocked).toBe(true);
                 const calls = faux.state.callCount;
+                const sendAttempts = sent.length;
                 restart();
                 telegram.sendError = {
                     code: 403,
@@ -1463,16 +2417,23 @@ test.skipIf(!databaseUrl)(
                 ]);
                 await done(2);
                 expect(faux.state.callCount).toBe(calls);
-                expect(sent.at(-1)).toEqual({
-                    chatId: group.id,
-                    text: 'Checking rights',
-                    options: { message_thread_id: 7 },
-                });
+                expect(sent).toHaveLength(sendAttempts);
                 telegram.sendError = undefined;
-                faux.setResponses([fauxAssistantMessage('done')]);
+                faux.setResponses([fauxAssistantMessage([])]);
+                const bot = { id: 99, first_name: 'Slusha', is_bot: true };
                 batches.push([
                     {
                         update_id: 3,
+                        my_chat_member: {
+                            chat: group,
+                            date: Math.floor(Date.now() / 1000),
+                            from: user,
+                            old_chat_member: { status: 'left', user: bot },
+                            new_chat_member: { status: 'member', user: bot },
+                        },
+                    },
+                    {
+                        update_id: 4,
                         message: {
                             ...message(3, 'slusha restored', group),
                             is_topic_message: true,
@@ -1480,12 +2441,12 @@ test.skipIf(!databaseUrl)(
                         },
                     },
                 ]);
-                await done(3);
+                await done(4);
                 expect(faux.state.callCount).toBe(calls + 1);
                 expect((await db.select().from(chats))[0]?.sendBlocked).toBe(false);
-                expect(deleted).toHaveLength(1);
+                expect(deleted).toHaveLength(0);
                 expect((await db.select().from(events)).map((row) => row.updateId)).toEqual([
-                    1, 2, 3,
+                    1, 2, 3, 4,
                 ]);
             } finally {
                 await ingestion.stop();
@@ -1498,7 +2459,10 @@ test.skipIf(!databaseUrl)(
     'authorization failures do not block subsequent chat updates or mark send rights lost',
     async () => {
         await withApp(async ({ db, telegram, processUpdate }) => {
-            telegram.memberError = { code: 400, description: 'Bad Request: chat not found' };
+            telegram.memberError = {
+                code: 400,
+                description: 'Bad Request: chat not found',
+            };
             const other = { id: 43, is_bot: false, first_name: 'Bob' } as const;
             await processUpdate({
                 update_id: 1,
@@ -1713,6 +2677,7 @@ test.skipIf(!databaseUrl)(
                     if (scenario.textModel) imageModels.clear();
                     telegram.files = [];
                     telegram.customEmojiRequests = [];
+
                     let context = '';
                     faux.setResponses([
                         (input) => {
@@ -1724,26 +2689,42 @@ test.skipIf(!databaseUrl)(
                         update_id: 1,
                         message: { ...message(1, ''), ...scenario.message },
                     });
+
                     expect(telegram.files).toEqual(scenario.file ? [scenario.file] : []);
                     expect(telegram.customEmojiRequests).toEqual(
                         scenario.lookup ? [['custom']] : [],
                     );
                     if (scenario.text) expect(context).toContain(scenario.text);
-                    const encoded = context.match(/"data":"([^"]+)","mimeType":"image\/png"/)?.[1];
+                    const preview = context.match(
+                        /"data":"([^"]+)","mimeType":"image\/(png|jpeg)"/,
+                    );
                     if (!scenario.file) {
-                        expect(encoded).toBeUndefined();
+                        expect(preview).toBeNull();
                         expect(context).not.toContain('Telegram previews');
                         return;
                     }
                     expect(context).toContain(
                         `[Telegram previews (still images, in order): ${scenario.kind}]`,
                     );
-                    expect(encoded).toBeDefined();
-                    const png = Buffer.from(encoded!, 'base64');
-                    expect([...png.subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
-                    expect(
-                        Math.max(png.readUInt32BE(16), png.readUInt32BE(20)),
-                    ).toBeLessThanOrEqual(768);
+                    expect(preview).not.toBeNull();
+                    const bytes = Buffer.from(preview![1]!, 'base64');
+                    if (
+                        scenario.file === 'video' ||
+                        scenario.kind === 'animated sticker' ||
+                        scenario.kind === 'document thumbnail'
+                    ) {
+                        expect(preview![2]).toBe('jpeg');
+                        expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+                        if (scenario.file === 'image') expect(bytes).toEqual(Buffer.from(image));
+                    } else {
+                        expect(preview![2]).toBe('png');
+                        expect([...bytes.subarray(0, 8)]).toEqual([
+                            137, 80, 78, 71, 13, 10, 26, 10,
+                        ]);
+                        expect(
+                            Math.max(bytes.readUInt32BE(16), bytes.readUInt32BE(20)),
+                        ).toBeLessThanOrEqual(768);
+                    }
                 });
             }
         } finally {
@@ -1784,7 +2765,9 @@ test.skipIf(!databaseUrl)(
                             return [update(1, 'first message'), update(2, 'second message')];
                         }
                         await new Promise<void>((resolve) =>
-                            signal?.addEventListener('abort', () => resolve(), { once: true }),
+                            signal?.addEventListener('abort', () => resolve(), {
+                                once: true,
+                            }),
                         );
                         return [];
                     },
@@ -1802,7 +2785,7 @@ test.skipIf(!databaseUrl)(
 
                 expect(context).toContain('first message');
                 expect(context).toContain('second message');
-                expect(faux.state.callCount).toBe(2);
+                expect(faux.state.callCount).toBe(1);
                 expect(sent.map((reply) => reply.text)).toEqual(['both received']);
             } finally {
                 await ingestion.stop();
@@ -1822,7 +2805,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([
                 (input) => {
                     context = JSON.stringify(input.messages);
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
             await processUpdate(update(4, 'after opt-in'));
@@ -1840,7 +2823,7 @@ test.skipIf(!databaseUrl)(
     '/forget resets agent context without deleting persisted events',
     async () => {
         await withApp(async ({ db, faux, processUpdate, sessions }) => {
-            faux.setResponses([fauxAssistantMessage('done')]);
+            faux.setResponses([fauxAssistantMessage([])]);
             await processUpdate(update(1, 'before reset marker'));
             await processUpdate(update(2, '/forget'));
             const [reset] = await db.select().from(conversations);
@@ -1852,7 +2835,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([
                 (input) => {
                     context = JSON.stringify(input.messages);
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
             await processUpdate(update(3, 'after reset marker'));
@@ -1952,21 +2935,20 @@ test.skipIf(!databaseUrl)('generated character names trigger group replies', asy
         await settings.setOption({ scope: 'chat', chatId: -100 }, 'names', []);
         await processUpdate(update(100, '/character set 12', group));
         const count = faux.state.callCount;
-        faux.setResponses([fauxAssistantMessage('hello')]);
+        faux.setResponses([fauxAssistantMessage([])]);
         await processUpdate(update(101, 'Привет, Мира!', group));
         expect(faux.state.callCount).toBe(count + 1);
     });
 });
 
 test.skipIf(!databaseUrl)(
-    'reply triggers and prompt settings apply global, chat and user overrides',
+    'reply triggers and prompt settings apply global and chat overrides',
     async () => {
         await withApp(async ({ faux, settings, processUpdate }) => {
             await settings.setOption({ scope: 'global' }, 'randomReplyProbability', 0);
             await settings.setOption({ scope: 'global' }, 'names', ['globalname']);
             await settings.setOption({ scope: 'chat', chatId: group.id }, 'names', ['roomname']);
-            await settings.setOption({ scope: 'user', userId: user.id }, 'names', ['specialname']);
-            await processUpdate(update(1, 'roomname', group));
+            await processUpdate(update(1, 'globalname', group));
             expect(faux.state.callCount).toBe(0);
             await processUpdate(update(2, '/language en', group));
             await processUpdate(update(3, '/hatemode', group));
@@ -1974,10 +2956,10 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([
                 (input) => {
                     prompt = JSON.stringify(input);
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
-            await processUpdate(update(4, 'specialname hello', group));
+            await processUpdate(update(4, 'roomname hello', group));
             expect(faux.state.callCount).toBe(1);
             expect(prompt).toContain('preferred chat language is en');
             expect(prompt).toContain('playful hater');
@@ -1991,7 +2973,11 @@ test.skipIf(!databaseUrl)('only Slusha admins can toggle the shell tool', async 
         await processUpdate({
             update_id: 5,
             message: {
-                ...message(1, '/shell off', { id: bob.id, type: 'private', first_name: 'Bob' }),
+                ...message(1, '/shell off', {
+                    id: bob.id,
+                    type: 'private',
+                    first_name: 'Bob',
+                }),
                 from: bob,
             },
         });
@@ -2010,7 +2996,7 @@ test.skipIf(!databaseUrl)('only Slusha admins can toggle the shell tool', async 
         ]);
         await processUpdate(update(2, 'hello'));
         expect(offered).toEqual(['codemode']);
-        expect(prompt).not.toContain('Run a host-authorized command');
+        expect(prompt).not.toContain('Run a shell command in this chat');
         await processUpdate(update(3, '/shell on'));
         faux.setResponses([
             (input) => {
@@ -2021,7 +3007,7 @@ test.skipIf(!databaseUrl)('only Slusha admins can toggle the shell tool', async 
         ]);
         await processUpdate(update(4, 'hello again'));
         expect(offered).toEqual(['codemode']);
-        expect(prompt).toContain('Run a host-authorized command');
+        expect(prompt).toContain('Run a shell command in this chat');
     });
 });
 
@@ -2030,7 +3016,7 @@ test.skipIf(!databaseUrl)(
     async () => {
         await withApp(
             async ({ db, faux, sent, processUpdate }) => {
-                faux.setResponses([fauxAssistantMessage('a response with tokens')]);
+                faux.setResponses([fauxAssistantMessage([fauxThinking('thinking with tokens')])]);
                 await processUpdate(update(1, 'slusha first', group));
                 const rows = await db.select().from(usage);
                 expect(rows).toHaveLength(2);
@@ -2062,6 +3048,113 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
+    'replays concise Telegram service and attachment events for text-only models after reopening',
+    async () => {
+        await withApp(
+            async ({ actions, faux, imageModels, processUpdate, reopen, settings, telegram }) => {
+                imageModels.clear();
+                faux.getModel().input = ['text'];
+                await settings.setOption(
+                    { scope: 'chat', chatId: group.id },
+                    'randomReplyProbability',
+                    0,
+                );
+
+                const date = Math.floor(Date.now() / 1000);
+                const bob = {
+                    id: 43,
+                    first_name: 'Bob',
+                    is_bot: false,
+                    language_code: 'internal-marker',
+                };
+                const key = { chatId: group.id, topicId: 0 };
+                function serviceMessage(id: number) {
+                    return { message_id: id, date, chat: group, from: user };
+                }
+
+                await processUpdate({
+                    update_id: 1,
+                    message: { ...serviceMessage(1), new_chat_members: [bob] },
+                });
+                await processUpdate({
+                    update_id: 2,
+                    message: { ...serviceMessage(2), new_chat_title: 'Project Atlas' },
+                });
+                await processUpdate({
+                    update_id: 3,
+                    message: {
+                        ...serviceMessage(3),
+                        caption: 'Use this instead.',
+                        document: {
+                            file_name: 'schedule.pdf',
+                            mime_type: 'application/pdf',
+                            file_size: 17352,
+                            file_id: 'download-token',
+                            file_unique_id: 'unique-file-token',
+                        },
+                    },
+                });
+                const leave = {
+                    update_id: 4,
+                    message: { ...serviceMessage(4), left_chat_member: bob },
+                };
+                await processUpdate(leave);
+                await processUpdate(leave);
+                await processUpdate({
+                    update_id: 5,
+                    message_reaction_count: {
+                        chat: group,
+                        date,
+                        message_id: 3,
+                        reactions: [{ type: { type: 'emoji', emoji: '👍' }, total_count: 2 }],
+                    },
+                });
+                expect(faux.state.callCount).toBe(0);
+
+                await reopen(async () => {});
+                let context: readonly Message[] = [];
+                faux.setResponses([
+                    (input) => {
+                        context = input.messages;
+                        return fauxAssistantMessage([]);
+                    },
+                ]);
+                await processUpdate(update(6, '@slusha_bot what happened?', group));
+
+                const input = JSON.stringify(context);
+                const doc =
+                    '[Telegram attachment: document {"name":"schedule.pdf","mimeType":"application/pdf","sizeBytes":17352}]';
+                const history = await actions.history!(key, {});
+                for (const summary of [
+                    'members joined',
+                    'title changed',
+                    'Project Atlas',
+                    'Use this instead.',
+                    'schedule.pdf',
+                    '17352',
+                    'member left',
+                    '👍',
+                ]) {
+                    expect(input).toContain(summary);
+                    expect(history).toContain(summary);
+                }
+                expect(history.match(/member left/g)).toHaveLength(1);
+                expect(history).toContain(doc);
+                expect(await actions.history!(key, { query: 'schedule.pdf' })).toContain(doc);
+                expect(await actions.history!(key, { query: 'Project Atlas' })).toContain(
+                    'title changed',
+                );
+                for (const field of ['internal-marker', 'unique-file-token', 'download-token']) {
+                    expect(input).not.toContain(field);
+                    expect(history).not.toContain(field);
+                }
+                expect(telegram.files ?? []).toHaveLength(0);
+            },
+        );
+    },
+);
+
+test.skipIf(!databaseUrl)(
     'old group messages do not generate; edits and reactions enter later context',
     async () => {
         await withApp(async ({ db, faux, processUpdate }) => {
@@ -2071,11 +3164,17 @@ test.skipIf(!databaseUrl)(
 
             await processUpdate({
                 update_id: 2,
-                edited_message: { ...message(1, 'edited old message', group, old), edit_date: old },
+                edited_message: {
+                    ...message(1, 'edited old message', group, old),
+                    edit_date: old,
+                },
             });
             await processUpdate({
                 update_id: 3,
-                edited_message: { ...message(1, 'edited again', group, old), edit_date: old },
+                edited_message: {
+                    ...message(1, 'edited again', group, old),
+                    edit_date: old,
+                },
             });
             await processUpdate({
                 update_id: 4,
@@ -2093,7 +3192,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([
                 (input) => {
                     context = JSON.stringify(input.messages);
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
             await processUpdate(update(5, 'slusha now', group));
@@ -2113,15 +3212,66 @@ test.skipIf(!databaseUrl)(
     },
 );
 
+test.skipIf(!databaseUrl)('summarizes reaction bursts without displacing messages', async () => {
+    await withApp(async ({ db, faux, processUpdate }) => {
+        const date = Math.floor(Date.now() / 1000);
+        await processUpdate(update(1, 'message before the burst', group), { deferReply: true });
+        const people = ['Diana', 'Dan', 'Jean', 'Alice', 'Bob'];
+        const reactions = Array.from({ length: 205 }, (_, i) => {
+            const person = i % people.length;
+            const actor = { id: 100 + person, first_name: people[person]!, is_bot: false };
+            return {
+                chatId: group.id,
+                messageId: 1,
+                userId: actor.id,
+                kind: 'reaction',
+                payload: {
+                    chat: group,
+                    message_id: 1,
+                    user: actor,
+                    date,
+                    old_reaction: [],
+                    new_reaction: [{ type: 'emoji', emoji: '👍' }],
+                },
+                occurredAt: new Date(date * 1000),
+            };
+        });
+        await db.insert(events).values(reactions);
+
+        let context = '';
+        function capture(input: { messages: readonly Message[] }) {
+            context = JSON.stringify(input.messages);
+            return fauxAssistantMessage([]);
+        }
+        faux.setResponses([capture, capture]);
+        await processUpdate(update(2, 'slusha hi', group));
+        expect(context).toContain('message before the burst');
+        expect(context.match(/5 people reacted to messages/g)).toHaveLength(1);
+        expect(context).toContain('Bob, Alice, Jean, and 2 others');
+        expect(context).not.toContain('Reaction changed on m1');
+
+        // The summary depends on every member of the burst, not only its last event.
+        await db.update(events).set({ optedOut: true }).where(eq(events.userId, 103));
+        await processUpdate(update(3, 'slusha again', group));
+        expect(faux.state.callCount).toBe(2);
+        expect(context).not.toContain('people reacted to messages');
+    });
+});
+
 test.skipIf(!databaseUrl)(
-    'rotation reseeds only 20 eligible events and releases opted-in history without replaying tools',
+    'rotation reseeds only 40 eligible events and releases opted-in history without replaying tools',
     async () => {
         const app = await appFixture({}, 4096);
         try {
             const { db, faux, sent, processUpdate, actions, sessions } = app;
             faux.setResponses([
                 fauxAssistantMessage(
-                    [fauxCodemodeCall('send_reply', { targetRef: 'm1', text: 'one side effect' })],
+                    [
+                        fauxCodemodeCall('send_reply', {
+                            targetRef: 'm1',
+                            text: 'one side effect',
+                        }),
+                    ],
                     { stopReason: 'toolUse' },
                 ),
                 fauxAssistantMessage('done'),
@@ -2166,8 +3316,8 @@ test.skipIf(!databaseUrl)(
             expect(context).toContain('trigger rotation');
             expect(context).toContain('released secret');
             expect(context).not.toContain('still hidden');
-            expect(context).not.toContain('buffer-37');
-            expect(context).toContain('buffer-38');
+            expect(context).not.toContain('buffer-17');
+            expect(context).toContain('buffer-18');
             expect(sent.filter((item) => item.text === 'one side effect')).toHaveLength(1);
             const [released] = await db.select().from(events).where(eq(events.updateId, 58));
             const [hidden] = await db.select().from(events).where(eq(events.updateId, 61));
@@ -2188,7 +3338,7 @@ test.skipIf(!databaseUrl)(
     'idle rotation uses the last generation across passive messages and restart',
     async () => {
         await withApp(async (app) => {
-            const { db, faux, processUpdate, snapshot, sent } = app;
+            const { db, faux, processUpdate, snapshot, sent, settings } = app;
             const originalNow = Date.now;
             let now = originalNow();
             Date.now = () => now;
@@ -2206,7 +3356,7 @@ test.skipIf(!databaseUrl)(
                     fauxAssistantMessage('old assistant transcript', { timestamp: now }),
                 ]);
                 await processUpdate(update(1, 'initial history'));
-                now += 10 * 60 * 1000 - 1;
+                now += 30 * 60 * 1000 - 1;
                 let context = '';
                 faux.setResponses([
                     (input) => {
@@ -2218,19 +3368,22 @@ test.skipIf(!databaseUrl)(
                 ]);
                 await processUpdate(update(2, 'fresh generation'));
                 expect((await db.select().from(conversations))[0]?.generation).toBe(0);
-                expect(context).toContain('old assistant transcript');
+                expect(context).not.toContain('old assistant transcript');
                 expect(context).toContain('toolCall');
 
-                now += 10 * 60 * 1000 - 1;
-                await processUpdate(update(3, 'passive recent history'), { deferReply: true });
+                now += 30 * 60 * 1000 - 1;
+                await processUpdate(update(3, 'passive recent history'), {
+                    deferReply: true,
+                });
                 expect((await db.select().from(conversations))[0]?.generation).toBe(0);
                 await snapshot();
+                await settings.setOption({ scope: 'global' }, 'ai.historyRebuildEvents', 3);
                 now += 1;
                 const sessions = app.sessions;
                 const run = sessions.run.bind(sessions);
                 sessions.run = async (key, input) => {
                     // The old Telegram reply was seeded, but isn't a model generation.
-                    expect(await sessions.shouldRotate(key, input.model)).toBe(false);
+                    expect(await sessions.shouldRotate(key, input.model, 40)).toBe(false);
                     return run(key, input);
                 };
                 faux.setResponses([
@@ -2241,7 +3394,7 @@ test.skipIf(!databaseUrl)(
                 ]);
                 await processUpdate(update(4, 'after idle'));
                 expect((await db.select().from(conversations))[0]?.generation).toBe(1);
-                expect(context).toContain('initial history');
+                expect(context).not.toContain('initial history');
                 expect(context).toContain('fresh generation');
                 expect(context).toContain('passive recent history');
                 expect(context).toContain('after idle');
@@ -2300,6 +3453,8 @@ test.skipIf(!databaseUrl)(
             expect(context).toContain('eligible before opt-out');
             await processUpdate(update(8, '/optin'));
             await app.snapshot();
+            // Reopening replaces the sessions object, including its rotation stub.
+            app.sessions.shouldRotate = async () => false;
             faux.setResponses([
                 (input) => {
                     context = JSON.stringify(input.messages);
@@ -2466,7 +3621,9 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([fauxAssistantMessage('done')]);
             await processUpdate(update(1, 'small seed'));
             sessions.shouldRotate = async () => true;
-            await processUpdate(update(2, `huge-seed-${'x'.repeat(1000)}`), { deferReply: true });
+            await processUpdate(update(2, `huge-seed-${'x'.repeat(1000)}`), {
+                deferReply: true,
+            });
             let context = '';
             faux.setResponses([
                 (input) => {
@@ -2485,7 +3642,9 @@ test.skipIf(!databaseUrl)(
 
 test.skipIf(!databaseUrl)('history searches past the most recent 100 events', async () => {
     await withApp(async ({ actions, processUpdate }) => {
-        await processUpdate(update(1, 'older unique record'), { deferReply: true });
+        await processUpdate(update(1, 'older unique record'), {
+            deferReply: true,
+        });
         for (let id = 2; id <= 105; id++)
             await processUpdate(update(id, `message ${id}`), { deferReply: true });
         expect(
@@ -2532,11 +3691,11 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
-    'rotation uses the latest context threshold and restores recent history after forget',
+    'rotation uses the configured context threshold and restores recent history after forget',
     async () => {
-        const app = await appFixture({}, 10000);
+        const app = await appFixture({}, 20_000);
         try {
-            const { db, faux, processUpdate, resetChats } = app;
+            const { db, faux, processUpdate, resetChats, settings, sessions } = app;
             function topic(id: number, text: string, topicId: number): Update {
                 return {
                     update_id: id,
@@ -2552,14 +3711,20 @@ test.skipIf(!databaseUrl)(
             await processUpdate(topic(2, '/forget', 1));
             faux.setResponses([fauxAssistantMessage('ok')]);
             await processUpdate(topic(3, 'slusha small', 1));
-            faux.setResponses([fauxAssistantMessage('x'.repeat(40000))]);
+            faux.setResponses([fauxAssistantMessage('x'.repeat(8000))]);
             await processUpdate(topic(4, 'slusha grow', 1));
             expect(
                 (await db.select().from(conversations).where(eq(conversations.topicId, 1)))[0]
                     ?.generation,
             ).toBe(1);
 
-            await processUpdate(topic(5, 'other topic secret', 2), { deferReply: true });
+            expect(await sessions.shouldRotate({ chatId: group.id, topicId: 1 }, 'test', 40)).toBe(
+                false,
+            );
+            await settings.setOption({ scope: 'global' }, 'ai.contextRotationPercent', 10);
+            await processUpdate(topic(5, 'other topic secret', 2), {
+                deferReply: true,
+            });
             let context = '';
             faux.setResponses([
                 (input) => {
@@ -2599,7 +3764,12 @@ test.skipIf(!databaseUrl)(
         await withApp(async ({ db, faux, sent, processUpdate, snapshot, restore }) => {
             faux.setResponses([
                 fauxAssistantMessage(
-                    [fauxCodemodeCall('send_reply', { targetRef: 'm1', text: 'baseline reply' })],
+                    [
+                        fauxCodemodeCall('send_reply', {
+                            targetRef: 'm1',
+                            text: 'baseline reply',
+                        }),
+                    ],
                     { stopReason: 'toolUse' },
                 ),
                 fauxAssistantMessage('done'),
@@ -2664,9 +3834,9 @@ test.skipIf(!databaseUrl)(
                 bobTotal,
             );
             expect(context).toContain('baseline reply');
-            expect(transcript.match(/\[m1001\] Slusha: baseline reply/g)).toHaveLength(1);
+            expect(transcript).not.toContain('[m1001] Slusha: baseline reply');
             expect(transcript.match(/missing user text/g)).toHaveLength(1);
-            expect(transcript.match(/\[m1002\] Slusha: durable bot reply/g)).toHaveLength(1);
+            expect(transcript).not.toContain('[m1002] Slusha: durable bot reply');
             expect(transcript.match(/later committed input/g)).toHaveLength(1);
             expect(sent.filter((reply) => reply.text === 'durable bot reply')).toHaveLength(1);
         });
@@ -2701,6 +3871,259 @@ test.skipIf(!databaseUrl)(
     },
 );
 
+test.skipIf(!databaseUrl)('linked channel comments inherit the stored parent scope', async () => {
+    await withApp(async ({ actions, db, processUpdate }) => {
+        const root = {
+            ...message(300, 'missing channel post', group),
+            is_automatic_forward: true as const,
+            reply_to_message: undefined,
+        };
+        const direct = { ...message(301, 'direct comment', group), reply_to_message: root };
+        const nested = {
+            ...message(302, 'nested comment', group),
+            message_thread_id: 300,
+            reply_to_message: { ...direct, reply_to_message: undefined },
+        };
+
+        async function send(item: NonNullable<Update['message']>) {
+            await processUpdate(
+                { update_id: item.message_id, message: item },
+                { deferReply: true },
+            );
+        }
+
+        await send(direct);
+        await send(nested);
+        await send({
+            ...message(303, 'no thread comment', group),
+            reply_to_message: { ...nested, reply_to_message: undefined },
+        });
+
+        await send(message(310, 'ordinary parent', group));
+        await send({
+            ...message(311, 'ordinary reply', group),
+            message_thread_id: 310,
+            reply_to_message: {
+                ...message(310, 'ordinary parent', group),
+                reply_to_message: undefined,
+            },
+        });
+        const forum = {
+            ...message(320, 'forum parent', group),
+            is_topic_message: true as const,
+            message_thread_id: 320,
+            reply_to_message: undefined,
+        };
+        await send(forum);
+        await send({ ...message(321, 'not a forum comment', group), reply_to_message: forum });
+        await send({
+            ...message(322, 'mismatched thread', group),
+            message_thread_id: 999,
+            reply_to_message: { ...direct, reply_to_message: undefined },
+        });
+        const otherChat = { ...group, id: -200 };
+        await send({
+            ...message(323, 'cross chat reply', otherChat),
+            reply_to_message: { ...direct, reply_to_message: undefined },
+        });
+        await send({ ...message(324, 'cross chat forward', otherChat), reply_to_message: root });
+
+        await db.update(events).set({ optedOut: true }).where(eq(events.messageId, 301));
+        await send({
+            ...message(325, 'hidden parent comment', group),
+            reply_to_message: { ...direct, reply_to_message: undefined },
+        });
+        await db.insert(events).values({
+            chatId: group.id,
+            topicId: 300,
+            messageId: 330,
+            kind: 'bot_message',
+            payload: message(330, 'bot parent', group),
+            occurredAt: new Date(),
+        });
+        await send({
+            ...message(331, 'bot parent comment', group),
+            reply_to_message: { ...message(330, 'bot parent', group), reply_to_message: undefined },
+        });
+        await send({ ...message(340, 'received channel post', group), is_automatic_forward: true });
+        await send({
+            ...message(341, 'explicit root wins', group),
+            message_thread_id: 340,
+            reply_to_message: { ...direct, reply_to_message: undefined },
+        });
+
+        const rows = await db
+            .select({ messageId: events.messageId, topicId: events.topicId })
+            .from(events)
+            .where(eq(events.kind, 'message'));
+        expect(Object.fromEntries(rows.map((row) => [row.messageId, row.topicId]))).toEqual({
+            301: 300,
+            302: 300,
+            303: 300,
+            310: 0,
+            311: 0,
+            320: 320,
+            321: 0,
+            322: 0,
+            323: 0,
+            324: 0,
+            325: 300,
+            331: 300,
+            340: 340,
+            341: 340,
+        });
+        const comments = await actions.history!({ chatId: group.id, topicId: 300 }, {});
+        const main = await actions.history!({ chatId: group.id, topicId: 0 }, {});
+        expect(comments).toContain('nested comment');
+        expect(comments).toContain('no thread comment');
+        expect(comments).not.toContain('ordinary reply');
+        expect(main).toContain('ordinary reply');
+        expect(main).not.toContain('nested comment');
+    });
+});
+
+test.skipIf(!databaseUrl)(
+    'group metadata is fetched as a regular member and cached independently of the prompt',
+    async () => {
+        await withApp(async ({ db, faux, processUpdate, restart, telegram }) => {
+            const discussion = {
+                ...group,
+                title: 'Release discussion',
+                username: 'releases_chat',
+                is_forum: true as const,
+            };
+            const channel = { id: -200, type: 'channel', title: 'Release announcements' } as const;
+            const fullInfo = {
+                accent_color_id: 0,
+                max_reaction_count: 1,
+                accepted_gift_types: {
+                    unlimited_gifts: false,
+                    limited_gifts: false,
+                    unique_gifts: false,
+                    premium_subscription: false,
+                    gifts_from_channels: false,
+                },
+            };
+            const pinnedAuthor = { ...user, id: 43 };
+            const requested: number[] = [];
+            let channelAccessible = true;
+            telegram.chatInfo = (id) => {
+                requested.push(id);
+                if (id === discussion.id)
+                    return {
+                        ...discussion,
+                        ...fullInfo,
+                        description: 'Release feedback and questions',
+                        invite_link: 'https://t.me/+PrivateInvite',
+                        linked_chat_id: channel.id,
+                        permissions: { can_send_messages: true, can_send_photos: false },
+                        slow_mode_delay: 30,
+                        photo: {
+                            small_file_id: 'DoNotExposeFileId',
+                            small_file_unique_id: 'SmallUnique',
+                            big_file_id: 'BigId',
+                            big_file_unique_id: 'BigUnique',
+                        },
+                        pinned_message: {
+                            ...message(90, 'Check the release notes before posting', discussion),
+                            from: pinnedAuthor,
+                        },
+                    };
+                if (id === channel.id && channelAccessible)
+                    return {
+                        ...channel,
+                        ...fullInfo,
+                        username: 'release_announcements',
+                        description: 'Official project updates',
+                    };
+            };
+            const bot = { id: 99, is_bot: true, first_name: 'Slusha' };
+            await processUpdate({
+                update_id: 100,
+                my_chat_member: {
+                    chat: discussion,
+                    from: user,
+                    date: Math.floor(Date.now() / 1000),
+                    old_chat_member: { status: 'left', user: bot },
+                    new_chat_member: { status: 'member', user: bot },
+                },
+            });
+            expect(requested).toEqual([discussion.id, channel.id]);
+
+            async function replyPrompt(
+                id: number,
+                chat: Parameters<typeof message>[2] = discussion,
+            ) {
+                let prompt = '';
+                faux.setResponses([
+                    ({ messages }) => {
+                        prompt = getCurrentSystemPrompt(messages);
+                        return fauxAssistantMessage('done');
+                    },
+                ]);
+                await processUpdate({ update_id: id, message: message(id, 'slusha hi', chat) });
+                return prompt;
+            }
+            const prompt = await replyPrompt(101);
+            expect(prompt).toContain('Release discussion');
+            expect(prompt).toContain('@releases_chat');
+            expect(prompt).toContain('Release feedback and questions');
+            expect(prompt).toContain('Check the release notes before posting');
+            expect(prompt).toContain('"type":"supergroup"');
+            expect(prompt).toContain('"is_forum":true');
+            expect(prompt).toContain('"can_send_photos":false');
+            expect(prompt).toContain('"has_photo":true');
+            expect(prompt).toContain('"slow_mode_seconds":30');
+            expect(prompt).toContain('Release announcements');
+            expect(prompt).toContain('@release_announcements');
+            expect(prompt).toContain('Official project updates');
+            expect(prompt).not.toContain('PrivateInvite');
+            expect(prompt).not.toContain('DoNotExposeFileId');
+            restart();
+            expect(await replyPrompt(102)).toBe(prompt);
+            expect(requested).toEqual([discussion.id, channel.id]);
+
+            async function expire() {
+                await db
+                    .update(chats)
+                    .set({ telegramContextCheckedAt: new Date(0) })
+                    .where(eq(chats.id, discussion.id));
+            }
+            await expire();
+            expect(await replyPrompt(103)).toBe(prompt);
+            expect(requested).toEqual([discussion.id, channel.id, discussion.id, channel.id]);
+            channelAccessible = false;
+            await expire();
+            const limited = await replyPrompt(104);
+            expect(limited).toContain('Release feedback and questions');
+            expect(limited).toContain(String(channel.id));
+            expect(limited).not.toContain('Official project updates');
+            expect(await replyPrompt(105)).toBe(limited);
+            expect(requested).toEqual([
+                discussion.id,
+                channel.id,
+                discussion.id,
+                channel.id,
+                discussion.id,
+                channel.id,
+            ]);
+
+            const existing = { ...discussion, id: -300, title: 'Existing group' };
+            const basic = await replyPrompt(106, existing);
+            expect(basic).toContain('Existing group');
+            expect(basic).not.toContain('Release feedback and questions');
+            expect(await replyPrompt(107, existing)).toBe(basic);
+            expect(requested.filter((id) => id === existing.id)).toHaveLength(1);
+
+            await db.insert(optOuts).values({ chatId: discussion.id, userId: pinnedAuthor.id });
+            const redacted = await replyPrompt(108);
+            expect(redacted).toContain('"pinned_message":{"id":90');
+            expect(redacted).not.toContain('Check the release notes before posting');
+            expect(requested.filter((id) => id === discussion.id)).toHaveLength(3);
+        });
+    },
+);
+
 test.skipIf(!databaseUrl)(
     'prompt settings follow chat context, character selection and start',
     async () => {
@@ -2714,7 +4137,6 @@ test.skipIf(!databaseUrl)(
                 { key: 'ai.commentsPromptAddition', value: 'comment guidance' },
                 { key: 'ai.hateModePrompt', value: 'hate guidance' },
                 { key: 'ai.finalPrompt', value: 'final guidance' },
-                { key: 'ai.chatActionsToolDescription', value: 'action guidance' },
                 { key: 'startMessage', value: 'custom greeting' },
             ]);
 
@@ -2730,8 +4152,8 @@ test.skipIf(!databaseUrl)(
             await processUpdate({ update_id: 101, message: message(101, 'hello') });
             expect(prompt).toContain('default character prompt');
             expect(prompt).toContain('private guidance');
-            expect(prompt).toContain('action guidance');
             expect(prompt).not.toContain('group guidance');
+            expect(prompt).not.toContain('comment guidance');
 
             await settings.setOption({ scope: 'chat', chatId: group.id }, 'hateMode', true);
             await processUpdate({
@@ -2742,24 +4164,41 @@ test.skipIf(!databaseUrl)(
                     from: { ...user, is_bot: true },
                 },
             });
-            faux.setResponses([
-                (input) => {
-                    prompt = JSON.stringify(input.messages);
-                    return fauxAssistantMessage('done');
-                },
-            ]);
-            await processUpdate({
-                update_id: 103,
-                message: { ...message(103, 'slusha hi', group), message_thread_id: 102 },
-            });
+            let commentSystemPrompt = '';
+            function captureCommentPrompt({ messages }: { messages: readonly Message[] }) {
+                prompt = JSON.stringify(messages);
+                commentSystemPrompt = getCurrentSystemPrompt(messages);
+                return fauxAssistantMessage(
+                    [fauxCodemodeCall('send_reply', { text: 'discussion reply' })],
+                    { stopReason: 'toolUse' },
+                );
+            }
+            faux.setResponses([captureCommentPrompt, captureCommentPrompt]);
+            for (const id of [103, 104]) {
+                await processUpdate({
+                    update_id: id,
+                    message: {
+                        ...message(id, 'slusha hi', group),
+                        message_thread_id: 102,
+                    },
+                });
+                expect(commentSystemPrompt).toContain('comment guidance');
+                expect(prompt.split('comment guidance')).toHaveLength(2);
+                expect(prompt).toContain('[Telegram comment thread]');
+            }
             expect(prompt).toContain('group guidance');
-            expect(prompt).toContain('comment guidance');
             expect(prompt).toContain('hate guidance');
             expect(prompt).not.toContain('private guidance');
+            expect(prompt).toContain('channel post');
+            expect(sent.at(-1)).toMatchObject({
+                chatId: group.id,
+                text: 'discussion reply',
+                options: { reply_parameters: { message_id: 102 } },
+            });
 
             await processUpdate({
-                update_id: 104,
-                message: message(104, '/character set 12', group),
+                update_id: 105,
+                message: message(105, '/character set 12', group),
             });
             faux.setResponses([
                 (input) => {
@@ -2767,12 +4206,45 @@ test.skipIf(!databaseUrl)(
                     return fauxAssistantMessage('done');
                 },
             ]);
-            await processUpdate({ update_id: 105, message: message(105, 'slusha hi', group) });
+            await processUpdate({
+                update_id: 106,
+                message: message(106, 'slusha hi', group),
+            });
             expect(prompt).toContain('A curious stargazer');
             expect(prompt).not.toContain('default character prompt');
+            expect(prompt).not.toContain('comment guidance');
         });
     },
 );
+
+test.skipIf(!databaseUrl)('advertises js-exec only when the chat can use it', async () => {
+    await withApp(async ({ settings, processUpdate, faux }) => {
+        const chat = { scope: 'chat', chatId: privateChat.id } as const;
+        async function promptFor(messageId: number) {
+            let prompt: string | undefined;
+            faux.setResponses([
+                ({ messages }) => {
+                    prompt = getCurrentSystemPrompt(messages);
+                    return fauxAssistantMessage('');
+                },
+            ]);
+            await processUpdate({ update_id: messageId, message: message(messageId, 'hello') });
+            expect(prompt).toBeDefined();
+            return prompt;
+        }
+
+        expect(await promptFor(100)).not.toContain('js-exec');
+
+        await settings.setOption(chat, 'javascriptEnabled', true);
+        const enabled = await promptFor(101);
+        expect(enabled).toContain("js-exec -c '<code>'");
+        expect(enabled).toContain('parsing or transforming JSON');
+        expect(enabled).toContain('use codemode directly');
+
+        await settings.setOption(chat, 'shellEnabled', false);
+        expect(await promptFor(102)).not.toContain('js-exec');
+    });
+});
 
 test.skipIf(!databaseUrl)(
     'splits formatted replies longer than 4096 chars and treats permanent 400 send errors as non-retryable',
@@ -2781,7 +4253,12 @@ test.skipIf(!databaseUrl)(
             const longReply = `**${'a'.repeat(3000)}\n${'b'.repeat(3000)}**`;
             faux.setResponses([
                 fauxAssistantMessage(
-                    [fauxCodemodeCall('send_reply', { targetRef: 'm1', text: longReply })],
+                    [
+                        fauxCodemodeCall('send_reply', {
+                            targetRef: 'm1',
+                            text: longReply,
+                        }),
+                    ],
                     { stopReason: 'toolUse' },
                 ),
                 fauxAssistantMessage('done'),
@@ -2801,6 +4278,7 @@ test.skipIf(!databaseUrl)(
                 options: {
                     reply_parameters: { message_id: 1 },
                     message_thread_id: 7,
+                    link_preview_options: { is_disabled: true },
                     entities: [{ type: 'bold', offset: 0, length: 3000 }],
                 },
             });
@@ -2809,6 +4287,7 @@ test.skipIf(!databaseUrl)(
                 text: 'b'.repeat(3000),
                 options: {
                     message_thread_id: 7,
+                    link_preview_options: { is_disabled: true },
                     entities: [{ type: 'bold', offset: 0, length: 3000 }],
                 },
             });
@@ -2821,7 +4300,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([
                 (input) => {
                     context = input.messages;
-                    return fauxAssistantMessage('done');
+                    return fauxAssistantMessage([]);
                 },
             ]);
             await processUpdate({
@@ -2832,20 +4311,18 @@ test.skipIf(!databaseUrl)(
                     message_thread_id: 7,
                 },
             });
-            expect(context.slice(-3)).toMatchObject([
-                {
-                    role: 'assistant',
-                    content: [{ type: 'text', text: `[m1001] Slusha: ${'a'.repeat(3000)}` }],
-                },
-                {
-                    role: 'assistant',
-                    content: [{ type: 'text', text: `[m1002] Slusha: ${'b'.repeat(3000)}` }],
-                },
-                {
-                    role: 'user',
-                    content: [{ type: 'text', text: '[m2] Alice: slusha what did you just send?' }],
-                },
-            ]);
+            expect(JSON.stringify(context)).toContain(longReply.slice(2, 100));
+            expect(context.at(-1)).toMatchObject({
+                role: 'user',
+                content: [
+                    {
+                        type: 'text',
+                        text: expect.stringContaining('slusha what did you just send?'),
+                    },
+                ],
+            });
+            expect(JSON.stringify(context)).not.toContain('[m1001] Slusha:');
+            expect(JSON.stringify(context)).not.toContain('[m1002] Slusha:');
             expect(sent).toHaveLength(2);
 
             telegram.sendError = {
@@ -2902,14 +4379,21 @@ test.skipIf(!databaseUrl)(
                 signals.push(signal);
                 if (signals.length === 2) refreshed.resolve();
                 return new Promise((_, reject) =>
-                    signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+                    signal.addEventListener('abort', () => reject(signal.reason), {
+                        once: true,
+                    }),
                 );
             };
             faux.setResponses([
                 async () => {
                     await refreshed.promise;
                     return fauxAssistantMessage(
-                        [fauxCodemodeCall('send_reply', { targetRef: 'm1', text: 'First reply' })],
+                        [
+                            fauxCodemodeCall('send_reply', {
+                                targetRef: 'm1',
+                                text: 'First reply',
+                            }),
+                        ],
                         { stopReason: 'toolUse' },
                     );
                 },
@@ -2938,6 +4422,203 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
+    'history follows a corroborated reply branch across a much later reply',
+    async () => {
+        await withApp(async ({ actions, faux, processUpdate, restart }) => {
+            const bob = { id: 43, is_bot: false, first_name: 'Bob' };
+            const charlie = { id: 44, is_bot: false, first_name: 'Charlie' };
+            const now = Math.floor(Date.now() / 1000);
+            const first = {
+                ...message(1, 'Which database should we use?', group, now - 86_400),
+                reply_to_message: undefined,
+            };
+            const lead = {
+                ...message(2, 'Use Postgres.', group, first.date + 4),
+                from: bob,
+                reply_to_message: first,
+            };
+            const orphan = {
+                ...message(3, 'We need transactional DDL.', group, first.date + 8),
+                from: bob,
+                reply_to_message: undefined,
+            };
+            for (const item of [
+                first,
+                lead,
+                orphan,
+                {
+                    ...message(4, 'Good point about migrations.', group, first.date + 15),
+                    reply_to_message: orphan,
+                },
+                {
+                    ...message(5, 'Unrelated branch from the same root.', group, first.date + 20),
+                    from: charlie,
+                    reply_to_message: first,
+                },
+                message(6, 'General chat noise.', group, first.date + 30),
+                {
+                    ...message(7, 'Other forum topic.', group),
+                    is_topic_message: true as const,
+                    message_thread_id: 700,
+                    reply_to_message: orphan,
+                },
+            ]) {
+                await processUpdate(
+                    { update_id: item.message_id, message: item },
+                    { deferReply: true },
+                );
+            }
+            restart();
+
+            let result = '';
+            faux.setResponses([
+                fauxAssistantMessage([fauxCodemodeCall('history', { branchRef: 'm3' })], {
+                    stopReason: 'toolUse',
+                }),
+                (input) => {
+                    const last = input.messages.at(-1);
+                    expect(last?.role).toBe('toolResult');
+                    result = JSON.stringify(last?.content);
+                    return fauxAssistantMessage('done');
+                },
+            ]);
+            await processUpdate({
+                update_id: 8,
+                message: {
+                    ...message(8, 'slusha what did we decide here?', group, now),
+                    from: charlie,
+                    reply_to_message: orphan,
+                },
+            });
+            expect(result).toContain('[m1] Alice: Which database should we use?');
+            expect(result).toContain('[m2] Bob (reply to m1): Use Postgres.');
+            expect(result).toContain(
+                '[m3] Bob: We need transactional DDL. [inferred follow-up to m2]',
+            );
+            expect(result).toContain('[m4] Alice (reply to m3): Good point about migrations.');
+            expect(result).toContain('[m8] Charlie (reply to m3)');
+            expect(result).not.toContain('Unrelated branch');
+            expect(result).not.toContain('General chat noise');
+            expect(result).not.toContain('Other forum topic');
+
+            const key = { chatId: group.id, topicId: 0 };
+            const fromLatest = await actions.history!(key, { branchRef: 'm8', limit: 3 });
+            expect(fromLatest).toContain('[m2]');
+            expect(fromLatest).toContain('[m3]');
+            expect(fromLatest).toContain('[m8]');
+            expect(fromLatest).not.toContain('[m1] Alice:');
+            expect(fromLatest).not.toContain('migrations');
+            const forumBranch = await actions.history!(
+                { ...key, topicId: 700 },
+                { branchRef: 'm7' },
+            );
+            expect(forumBranch).toContain('Other forum topic');
+            expect(forumBranch).not.toContain('We need transactional DDL.');
+            expect(actions.history!(key, { branchRef: 'm7' })).rejects.toThrow('not available');
+            expect(actions.history!(key, { branchRef: 'm3', aroundRef: 'm3' })).rejects.toThrow(
+                'branchRef can only be combined with limit',
+            );
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)('history does not infer a reply branch from timing alone', async () => {
+    await withApp(async ({ actions, db, processUpdate }) => {
+        const bob = { id: 43, is_bot: false, first_name: 'Bob' };
+        const charlie = { id: 44, is_bot: false, first_name: 'Charlie' };
+        const base = Math.floor(Date.now() / 1000) - 3_600;
+        const key = { chatId: group.id, topicId: 0 };
+
+        for (const [index, scenario] of [
+            'different person',
+            'long gap',
+            'interleaved discussion',
+            'low reply density',
+            'confirmation too late',
+            'external reply',
+            'hidden lead',
+            'no confirmation',
+        ].entries()) {
+            const id = 100 + index * 10;
+            const date = base + index * 300;
+            const first = {
+                ...message(id, 'Earlier discussion', group, date),
+                reply_to_message: undefined,
+            };
+            const lead = {
+                ...message(id + 4, 'Leading reply', group, date + 5),
+                from: bob,
+                reply_to_message: first,
+            };
+            const orphan = {
+                ...message(
+                    id + 6,
+                    'New unrelated subject',
+                    group,
+                    date + (scenario === 'long gap' ? 45 : 10),
+                ),
+                from: bob,
+                reply_to_message: undefined,
+                external_reply:
+                    scenario === 'external reply'
+                        ? { origin: { type: 'user' as const, date, sender_user: charlie } }
+                        : undefined,
+            };
+            const items: NonNullable<Update['message']>[] = [first];
+            if (scenario === 'low reply density') {
+                items.push(
+                    { ...message(id + 1, 'Casual chat one', group, date + 1), from: bob },
+                    message(id + 2, 'Casual chat two', group, date + 2),
+                    { ...message(id + 3, 'Casual chat three', group, date + 3), from: bob },
+                );
+            }
+            items.push(lead);
+            if (scenario === 'interleaved discussion') {
+                items.push({
+                    ...message(id + 5, 'Another person changes subject', group, date + 7),
+                    from: charlie,
+                });
+            }
+            items.push(orphan);
+            if (scenario !== 'no confirmation') {
+                items.push({
+                    ...message(
+                        id + 7,
+                        'Explicit answer to the new subject',
+                        group,
+                        orphan.date + (scenario === 'confirmation too late' ? 120 : 5),
+                    ),
+                    from: scenario === 'different person' ? charlie : user,
+                    reply_to_message: orphan,
+                });
+            }
+            for (const item of items) {
+                await processUpdate(
+                    { update_id: item.message_id, message: item },
+                    { deferReply: true },
+                );
+            }
+            if (scenario === 'hidden lead') {
+                await db
+                    .update(events)
+                    .set({ optedOut: true })
+                    .where(eq(events.messageId, lead.message_id));
+                expect(actions.history!(key, { branchRef: `m${lead.message_id}` })).rejects.toThrow(
+                    'not available',
+                );
+            }
+            const result = await actions.history!(key, { branchRef: `m${orphan.message_id}` });
+            expect(result).toContain('New unrelated subject');
+            if (scenario !== 'no confirmation')
+                expect(result).toContain('Explicit answer to the new subject');
+            expect(result).not.toContain('Leading reply');
+            expect(result).not.toContain('Earlier discussion');
+            expect(result).not.toContain('inferred follow-up');
+        }
+    });
+});
+
+test.skipIf(!databaseUrl)(
     'history supports chronological paging, aroundRef context, author/time filters, and privacy boundaries',
     async () => {
         await withApp(async ({ actions, faux, processUpdate }) => {
@@ -2957,7 +4638,10 @@ test.skipIf(!databaseUrl)(
             });
             await processUpdate({
                 update_id: 2,
-                message: { ...message(2, 'deploying postgres', group, base + 60), from: bob },
+                message: {
+                    ...message(2, 'deploying postgres', group, base + 60),
+                    from: bob,
+                },
             });
             await processUpdate({
                 update_id: 3,
@@ -2972,15 +4656,24 @@ test.skipIf(!databaseUrl)(
             });
             await processUpdate({
                 update_id: 5,
-                message: { ...message(5, 'postgres migration done', group, base + 180), from: bob },
+                message: {
+                    ...message(5, 'postgres migration done', group, base + 180),
+                    from: bob,
+                },
             });
             await processUpdate({
                 update_id: 6,
-                message: { ...message(6, 'lunch plans', group, base + 240), from: user },
+                message: {
+                    ...message(6, 'lunch plans', group, base + 240),
+                    from: user,
+                },
             });
             await processUpdate({
                 update_id: 7,
-                message: { ...message(7, 'pizza sounds good', group, base + 300), from: bob },
+                message: {
+                    ...message(7, 'pizza sounds good', group, base + 300),
+                    from: bob,
+                },
             });
 
             const recent = await actions.history!(key, { limit: 2 });
@@ -3022,7 +4715,7 @@ test.skipIf(!databaseUrl)(
             expect(inWindow).not.toContain('lunch plans');
 
             expect(actions.history!(key, { aroundRef: 'm4' })).rejects.toThrow('not available');
-            expect(actions.history!(key, { beforeRef: 'm4' })).rejects.toThrow('not available');
+            expect(await actions.history!(key, { beforeRef: 'm4' })).not.toContain('secret');
             expect(actions.history!(key, { aroundRef: 'm5', beforeRef: 'm6' })).rejects.toThrow(
                 'cannot be combined',
             );
@@ -3071,7 +4764,12 @@ test.skipIf(!databaseUrl)(
                 update_id: 10,
                 message: {
                     ...message(10, '/json', group),
-                    from: { id: 43, is_bot: false, first_name: 'Bob', username: 'bob_dev' },
+                    from: {
+                        id: 43,
+                        is_bot: false,
+                        first_name: 'Bob',
+                        username: 'bob_dev',
+                    },
                     is_topic_message: true,
                     message_thread_id: 7,
                     reply_to_message: {
@@ -3114,13 +4812,18 @@ test.skipIf(!databaseUrl)(
             // Whitelisted group works normally, and /character stays inside the forum topic.
             faux.setResponses([
                 fauxAssistantMessage(
-                    [fauxCodemodeCall('send_reply', { targetRef: 'm4', text: 'allowed reply' })],
+                    [
+                        fauxCodemodeCall('send_reply', {
+                            targetRef: 'm4',
+                            text: 'allowed reply',
+                        }),
+                    ],
                     { stopReason: 'toolUse' },
                 ),
                 fauxAssistantMessage('done'),
             ]);
             await processUpdate(update(4, 'slusha hi', group));
-            expect(faux.state.callCount).toBe(2);
+            expect(faux.state.callCount).toBe(1);
             expect(sent.some((item) => item.text === 'allowed reply')).toBe(true);
 
             await processUpdate({
@@ -3137,13 +4840,13 @@ test.skipIf(!databaseUrl)(
             await settings.apply({ scope: 'global' }, [{ key: 'allowedChatIds', value: [] }]);
             faux.setResponses([fauxAssistantMessage('blocked after empty')]);
             await processUpdate(update(6, 'slusha after remove', group));
-            expect(faux.state.callCount).toBe(2);
+            expect(faux.state.callCount).toBe(1);
 
             // Disabling whitelist allows private chat again.
             await settings.apply({ scope: 'global' }, [{ key: 'whitelistEnabled', value: false }]);
-            faux.setResponses([fauxAssistantMessage('done')]);
+            faux.setResponses([fauxAssistantMessage([])]);
             await processUpdate(update(7, 'now allowed again', privateChat));
-            expect(faux.state.callCount).toBe(3);
+            expect(faux.state.callCount).toBe(2);
         });
     },
 );
