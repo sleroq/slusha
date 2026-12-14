@@ -38,9 +38,12 @@
         "@opentelemetry/sdk-trace-base": "2.10.0",
         "@tma.js/init-data-node": "2.0.8",
         "abort-controller": "3.0.0",
+        "defuddle": "0.19.13",
         "drizzle-orm": "0.45.4",
         "grammy": "1.46.0",
+        "ipaddr.js": "2.5.0",
         "just-bash": "3.6.0",
+        "linkedom": "0.18.15",
         "postgres": "3.4.8",
         "telegram-md-entities": "0.9.0",
         "zod": "4.4.3"

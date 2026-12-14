@@ -75,8 +75,8 @@
             inherit pkgs bun source;
             cacheHash =
               {
-                aarch64-linux = "sha256-rFegf1apfiFxG7Qs7HhWJblQAlx3O451rZxtLlbkmEY=";
-                x86_64-linux = "sha256-FlAS/sD2MTtkjLq8N2K+Bu4bsfh5GaXj+rJF0/D0YfU=";
+                aarch64-linux = "sha256-fXWp1PbhTZaOe5gmOLRU9VJWifO3eJguy1Qh6OHDNQA=";
+                x86_64-linux = "sha256-LCfU60NeLXtJDER8AjWFoQ6vQHL5c+O40D/2cJ1Muro=";
               }
               .${system};
           };
