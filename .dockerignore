@@ -3,6 +3,7 @@
 !/bun.lock
 !/tsconfig.json
 !/src/
+!/locales/
 !/shared/
 !/packages/
 /packages/*/node_modules/
