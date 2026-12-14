@@ -120,9 +120,18 @@ test.skipIf(!databaseUrl)(
                 offsets.map(() => [
                     'message',
                     'edited_message',
+                    'channel_post',
+                    'edited_channel_post',
                     'message_reaction',
+                    'message_reaction_count',
+                    'my_chat_member',
+                    'chat_member',
                     'callback_query',
                     'inline_query',
+                    'business_connection',
+                    'business_message',
+                    'edited_business_message',
+                    'deleted_business_messages',
                 ]),
             );
 
@@ -158,12 +167,22 @@ test.skipIf(!databaseUrl)(
             expect(resumeAllowedUpdates).toEqual([
                 'message',
                 'edited_message',
+                'channel_post',
+                'edited_channel_post',
                 'message_reaction',
+                'message_reaction_count',
+                'my_chat_member',
+                'chat_member',
                 'callback_query',
                 'inline_query',
+                'business_connection',
+                'business_message',
+                'edited_business_message',
+                'deleted_business_messages',
             ]);
             expect(recovered).toEqual([1, 2, 4]);
-            expect(deferredReplies).toEqual([true, false, false]);
+            // The unsupported document still carries context and can close a burst.
+            expect(deferredReplies).toEqual([true, true, false]);
             await ingestion.stop();
         } finally {
             gate.resolve();
@@ -506,6 +525,185 @@ test.skipIf(!databaseUrl)(
             await ingestion.stop();
             expect(ingestion.isHealthy()).toBe(false);
         } finally {
+            await ingestion?.stop();
+            await close();
+            await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+            await sql.end();
+        }
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'isolates business message lanes from direct chats and coalesces same-sender bursts',
+    async () => {
+        if (!databaseUrl) throw new Error('TELEGRAM_TEST_DATABASE_URL is required');
+        const sql = postgres(databaseUrl, { max: 1 });
+        const schema = `telegram_business_${crypto.randomUUID().replaceAll('-', '')}`;
+        await sql.unsafe(`CREATE SCHEMA ${schema}`);
+        const url = new URL(databaseUrl);
+        url.searchParams.set('options', `-c search_path=${schema}`);
+        const { db, close } = createDb(url.toString());
+        const gate = deferred();
+        const seen: { id: number; deferReply: boolean }[] = [];
+        let ingestion: ReturnType<typeof createIngestion> | undefined;
+
+        try {
+            await sql.unsafe(
+                `CREATE TABLE ${schema}.updates (id bigint PRIMARY KEY, payload jsonb NOT NULL, received_at timestamptz DEFAULT now(), status text DEFAULT 'pending')`,
+            );
+
+            const peer = { id: 10, is_bot: false, first_name: 'Alice' } as const;
+            const owner = { id: 200, is_bot: false, first_name: 'Bob' } as const;
+            const peerChat = { id: 10, type: 'private', first_name: 'Alice' } as const;
+            const batch: Update[] = [
+                message(1, 10),
+                {
+                    update_id: 2,
+                    business_message: {
+                        message_id: 2,
+                        date: 0,
+                        business_connection_id: 'bc_1',
+                        from: peer,
+                        chat: peerChat,
+                        text: 'part 1',
+                    },
+                },
+                {
+                    update_id: 3,
+                    business_message: {
+                        message_id: 3,
+                        date: 0,
+                        business_connection_id: 'bc_1',
+                        from: peer,
+                        chat: peerChat,
+                        text: 'part 2',
+                    },
+                },
+                {
+                    update_id: 4,
+                    business_message: {
+                        message_id: 4,
+                        date: 0,
+                        business_connection_id: 'bc_1',
+                        from: owner,
+                        chat: peerChat,
+                        text: 'owner note',
+                    },
+                },
+            ];
+
+            let polled = false;
+            ingestion = createIngestion({
+                db,
+                api: {
+                    async getUpdates(_options, signal) {
+                        if (!polled) {
+                            polled = true;
+                            return batch;
+                        }
+                        await new Promise<void>((resolve) =>
+                            signal?.addEventListener('abort', () => resolve(), { once: true }),
+                        );
+                        return [];
+                    },
+                },
+                async processUpdate(update, context) {
+                    if (update.update_id === 1) await gate.promise;
+                    seen.push({ id: update.update_id, deferReply: context.deferReply });
+                },
+            });
+
+            await ingestion.start();
+            await until(() => seen.some((entry) => entry.id === 4));
+            // Business lane ran while regular DM chat 10 was still blocked on gate.
+            expect(seen).toEqual([
+                { id: 2, deferReply: true },
+                { id: 3, deferReply: false },
+                { id: 4, deferReply: false },
+            ]);
+
+            gate.resolve();
+            await until(() => seen.some((entry) => entry.id === 1));
+            await ingestion.stop();
+        } finally {
+            gate.resolve();
+            await ingestion?.stop();
+            await close();
+            await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+            await sql.end();
+        }
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'debounces across polls and isolates forum topics and private trace',
+    async () => {
+        if (!databaseUrl) throw new Error('TELEGRAM_TEST_DATABASE_URL is required');
+        const sql = postgres(databaseUrl, { max: 1 });
+
+        const schema = `telegram_lanes_${crypto.randomUUID().replaceAll('-', '')}`;
+        await sql.unsafe(`CREATE SCHEMA ${schema}`);
+        const url = new URL(databaseUrl);
+        url.searchParams.set('options', `-c search_path=${schema}`);
+        const { db, close } = createDb(url.toString());
+        const gate = deferred();
+        const seen: { id: number; defer: boolean }[] = [];
+        let ingestion: ReturnType<typeof createIngestion> | undefined;
+        try {
+            await sql.unsafe(
+                `CREATE TABLE ${schema}.updates (id bigint PRIMARY KEY, payload jsonb NOT NULL, received_at timestamptz DEFAULT now(), status text DEFAULT 'pending')`,
+            );
+
+            const forum = { id: -100, type: 'supergroup', title: 'Forum', is_forum: true } as const;
+            function topic(id: number, thread: number): Update {
+                return {
+                    update_id: id,
+                    message: {
+                        message_id: id,
+                        date: 0,
+                        chat: forum,
+                        from: { id: 99, is_bot: false, first_name: 'Test' },
+                        message_thread_id: thread,
+                        is_topic_message: true,
+                        text: 'hello',
+                    },
+                };
+            }
+            const trace = message(5, 10);
+            if (trace.message) trace.message.text = '/trace@mybot';
+            let poll = 0;
+            ingestion = createIngestion({
+                db,
+                botUsername: 'mybot',
+                api: {
+                    async getUpdates(_options, signal) {
+                        poll++;
+                        if (poll === 1) return [message(1, 10), topic(3, 11), topic(4, 12)];
+                        if (poll === 2) {
+                            await Bun.sleep(100);
+                            return [message(2, 10), trace];
+                        }
+                        await new Promise<void>((resolve) =>
+                            signal?.addEventListener('abort', () => resolve(), { once: true }),
+                        );
+                        return [];
+                    },
+                },
+                async processUpdate(update, context) {
+                    seen.push({ id: update.update_id, defer: context.deferReply });
+                    if (update.update_id === 3) await gate.promise;
+                },
+            });
+
+            await ingestion.start();
+            await until(() => [2, 4, 5].every((id) => seen.some((entry) => entry.id === id)));
+            expect(seen.find((entry) => entry.id === 1)?.defer).toBe(true);
+            expect(seen.find((entry) => entry.id === 2)?.defer).toBe(false);
+            expect(seen.findIndex((entry) => entry.id === 5)).toBeLessThan(
+                seen.findIndex((entry) => entry.id === 1),
+            );
+        } finally {
+            gate.resolve();
             await ingestion?.stop();
             await close();
             await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);

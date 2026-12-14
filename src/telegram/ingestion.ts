@@ -1,10 +1,28 @@
 import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
 import { GrammyError } from 'grammy';
-import type { Update } from 'grammy/types';
+import type { Message, Update } from 'grammy/types';
+import { commandName } from '../bot/events';
 import type { Db } from '../db/client';
 import { updates } from '../db/schema';
 import { callbackChatId } from './character';
-import { previewSources } from './messages';
+import { hasMessageContent } from './messages';
+
+const allowedUpdates = [
+    'message',
+    'edited_message',
+    'channel_post',
+    'edited_channel_post',
+    'message_reaction',
+    'message_reaction_count',
+    'my_chat_member',
+    'chat_member',
+    'callback_query',
+    'inline_query',
+    'business_connection',
+    'business_message',
+    'edited_business_message',
+    'deleted_business_messages',
+] satisfies Exclude<keyof Update, 'update_id'>[];
 
 // Telegram may randomize the next update ID after a week without updates.
 const offsetIdleMs = 6 * 24 * 60 * 60 * 1000;
@@ -19,13 +37,7 @@ export interface IngestionApi {
         options?: {
             offset?: number;
             timeout?: number;
-            allowed_updates?: (
-                | 'message'
-                | 'edited_message'
-                | 'message_reaction'
-                | 'callback_query'
-                | 'inline_query'
-            )[];
+            allowed_updates?: typeof allowedUpdates;
         },
         signal?: AbortSignal,
     ): Promise<Update[]>;
@@ -40,19 +52,55 @@ interface IngestionOptions {
     pruneIntervalMs?: number;
     maxAttempts?: number;
     initialRetryDelayMs?: number;
+    botUsername?: string;
 }
 
-function lane(update: Update): string {
+export function forumTopicId(message: Message): number {
+    return message.chat.type === 'supergroup' && message.chat.is_forum
+        ? (message.message_thread_id ?? 0)
+        : 0;
+}
+
+export function isPrivateTrace(update: Update, botUsername?: string): boolean {
+    return (
+        !!update.message &&
+        update.message.chat.type === 'private' &&
+        commandName(update.message, botUsername) === '/trace'
+    );
+}
+
+function lane(update: Update, botUsername?: string): string {
+    if (isPrivateTrace(update, botUsername)) return `trace:${update.update_id}`;
     const target = callbackChatId(update.callback_query?.data);
     if (target !== undefined) return `chat:${target}`;
     if (update.inline_query) return `inline:${update.inline_query.from.id}`;
+    if (update.business_connection) return `chat:${update.business_connection.user_chat_id}`;
+    const businessMessage = update.business_message ?? update.edited_business_message;
+    if (businessMessage) {
+        return `business:${businessMessage.business_connection_id ?? ''}:${businessMessage.chat.id}`;
+    }
+    if (update.deleted_business_messages) {
+        return `business:${update.deleted_business_messages.business_connection_id}:${update.deleted_business_messages.chat.id}`;
+    }
     if (update.message?.ephemeral_message_id !== undefined)
         return `ephemeral:${update.message.chat.id}`;
     const chat =
         update.message?.chat ??
         update.edited_message?.chat ??
+        update.channel_post?.chat ??
+        update.edited_channel_post?.chat ??
         update.message_reaction?.chat ??
+        update.message_reaction_count?.chat ??
+        update.my_chat_member?.chat ??
+        update.chat_member?.chat ??
         update.callback_query?.message?.chat;
+    const message =
+        update.message ??
+        update.edited_message ??
+        update.channel_post ??
+        update.edited_channel_post;
+    if (message && forumTopicId(message))
+        return `chat:${message.chat.id}:topic:${forumTopicId(message)}`;
     if (chat) return `chat:${chat.id}`;
     return 'other';
 }
@@ -67,7 +115,21 @@ function privateMessage(update: Update | undefined) {
     )
         return false;
     const text = message.text ?? message.caption ?? '';
-    return (text.length > 0 || previewSources(message).length > 0) && !text.startsWith('/');
+    return hasMessageContent(message) && !text.startsWith('/');
+}
+
+function businessBurstMessage(update: Update | undefined) {
+    const message = update?.business_message;
+    if (!message || !message.from || message.from.is_bot || message.sender_business_bot)
+        return undefined;
+    if (hasMessageContent(message)) return message;
+}
+
+function shouldDeferReply(current: Update, next: Update | undefined) {
+    if (privateMessage(current) && privateMessage(next)) return true;
+    const first = businessBurstMessage(current);
+    const second = businessBurstMessage(next);
+    return first !== undefined && second !== undefined && first.from?.id === second.from?.id;
 }
 
 function retryDelay(error: Error, delay: number) {
@@ -103,6 +165,7 @@ export function createIngestion({
     pruneIntervalMs = defaultPruneIntervalMs,
     maxAttempts = defaultMaxAttempts,
     initialRetryDelayMs = defaultInitialRetryDelayMs,
+    botUsername,
 }: IngestionOptions) {
     const queues = new Map<string, Update[]>();
     const workers = new Set<Promise<void>>();
@@ -137,7 +200,7 @@ export function createIngestion({
     }
 
     function schedule(update: Update, signal: AbortSignal) {
-        const key = lane(update);
+        const key = lane(update, botUsername);
         const existing = queues.get(key);
         if (existing) {
             existing.push(update);
@@ -148,7 +211,23 @@ export function createIngestion({
         queues.set(key, queue);
 
         const worker = Promise.resolve().then(async () => {
+            let debounced: Update | undefined;
             while (queue.length && !signal.aborted) {
+                const trailing = queue.at(-1);
+                const business = businessBurstMessage(trailing);
+                if (
+                    trailing !== debounced &&
+                    (privateMessage(trailing) ||
+                        (business &&
+                            business.from?.id === business.chat.id &&
+                            !(business.text ?? business.caption ?? '').startsWith('/')))
+                ) {
+                    const last = trailing;
+                    await wait(650, signal);
+                    if (signal.aborted) break;
+                    if (queue.at(-1) !== last) continue;
+                    debounced = last;
+                }
                 const current = queue[0];
                 let delay = initialRetryDelayMs;
                 let attempts = 0;
@@ -156,7 +235,7 @@ export function createIngestion({
                 while (!signal.aborted) {
                     try {
                         await processUpdate(current, {
-                            deferReply: privateMessage(current) && privateMessage(queue[1]),
+                            deferReply: shouldDeferReply(current, queue[1]),
                         });
                         await db
                             .update(updates)
@@ -216,13 +295,7 @@ export function createIngestion({
                     {
                         offset,
                         timeout: 30,
-                        allowed_updates: [
-                            'message',
-                            'edited_message',
-                            'message_reaction',
-                            'callback_query',
-                            'inline_query',
-                        ],
+                        allowed_updates: allowedUpdates,
                     },
                     signal,
                 );
