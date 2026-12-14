@@ -1,0 +1,16 @@
+{
+    "mcpServers": {
+        "langfuse": {
+            "command": "npx",
+            "args": [
+                "--yes",
+                "mcp-remote@0.17.2",
+                "https://metrics.divaltor.dev/api/public/mcp",
+                "--transport",
+                "http-only",
+                "--header",
+                "Authorization: Basic ${LANGFUSE_MCP_TOKEN}"
+            ]
+        }
+    }
+}
