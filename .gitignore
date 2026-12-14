@@ -10,3 +10,4 @@ node_modules/
 !/docs/mini-apps/
 /.envrc
 /.direnv/
+/test-results/
