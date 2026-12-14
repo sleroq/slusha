@@ -216,6 +216,7 @@ const webRoot = resolve('web/build');
 const server = Bun.serve({
     hostname: process.env.WEB_HOST ?? '0.0.0.0',
     port: Number(process.env.WEB_PORT ?? 8080),
+    maxRequestBodySize: 256 * 1024,
     async fetch(request) {
         const url = new URL(request.url);
         if (url.pathname === '/healthz') {
@@ -227,23 +228,42 @@ const server = Bun.serve({
                 return new Response('unhealthy: db', { status: 503 });
             }
         }
+
         if (url.pathname === '/api/config') return configHandler(request);
         if (url.pathname.startsWith('/api/')) return new Response('Not found', { status: 404 });
         if (request.method !== 'GET' && request.method !== 'HEAD')
             return new Response('Method not allowed', { status: 405 });
-        const path = resolve(webRoot, `.${url.pathname}`);
+
+        const relativePath = url.pathname === '/' ? '/index.html' : url.pathname;
+        const path = resolve(webRoot, `.${relativePath}`);
         if (path !== webRoot && !path.startsWith(`${webRoot}${sep}`))
             return new Response('Not found', { status: 404 });
+
         const file = Bun.file(path);
-        if (await file.exists()) return new Response(file);
+        if (await file.exists()) {
+            const headers = new Headers({ 'x-content-type-options': 'nosniff' });
+            if (relativePath.startsWith('/assets/')) {
+                headers.set('cache-control', 'public, max-age=31536000, immutable');
+            } else if (relativePath.endsWith('.html')) {
+                headers.set('cache-control', 'no-cache');
+            }
+            return new Response(file, { headers });
+        }
+
         if (
             request.headers.get('accept')?.includes('text/html') &&
             !url.pathname.startsWith('/assets/')
         ) {
             const index = Bun.file(resolve(webRoot, 'index.html'));
             if (await index.exists())
-                return new Response(index, { headers: { 'cache-control': 'no-cache' } });
+                return new Response(index, {
+                    headers: {
+                        'cache-control': 'no-cache',
+                        'x-content-type-options': 'nosniff',
+                    },
+                });
         }
+
         return new Response('Not found', { status: 404 });
     },
 });
