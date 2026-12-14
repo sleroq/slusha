@@ -3,34 +3,63 @@ import { CONFIG_CONTRACT_VERSION } from './config-contract-version.ts';
 
 const configScopeSchema = z.enum(['personal', 'private', 'group', 'global']);
 
-export const modelKeys = ['ai.model', 'ai.characterNamesModel'] as const;
+export const modelKeys = [
+    'ai.model',
+    'ai.characterNamesModel',
+    'ai.stickerDescriptionModel',
+] as const;
 export type ModelKey = (typeof modelKeys)[number];
 
 const reasoningKeys = ['ai.reasoningLevel', 'ai.characterNamesReasoningLevel'] as const;
 export type ReasoningKey = (typeof reasoningKeys)[number];
 
-export const adminOnlySettingKeys = [...modelKeys, ...reasoningKeys, 'shellEnabled'] as const;
+export const promptKeys = [
+    'ai.prompt',
+    'ai.prePrompt',
+    'ai.privateChatPromptAddition',
+    'ai.groupChatPromptAddition',
+    'ai.commentsPromptAddition',
+    'ai.hateModePrompt',
+    'ai.finalPrompt',
+    'startMessage',
+] as const;
 
-export function isAdminOnlySetting(key: string) {
-    return adminOnlySettingKeys.some((settingKey) => settingKey === key);
+export const adminOnlySettingKeys = [
+    ...modelKeys,
+    ...reasoningKeys,
+    ...promptKeys,
+    'ai.contextRotationPercent',
+    'ai.historyRebuildEvents',
+    'shellEnabled',
+    'javascriptEnabled',
+] as const;
+
+export type SkillPart = 'description' | 'body';
+export type SkillSettingKey = `skills.${string}.${SkillPart}`;
+
+export function skillSettingKey(name: string, part: SkillPart): SkillSettingKey {
+    return `skills.${name}.${part}`;
 }
 
-const matcherSchema = z.union([
-    z.string(),
-    z.strictObject({
-        __regex: z.string(),
-        flags: z.optional(z.string()),
-    }),
-]);
+export function parseSkillSettingKey(key: string): { name: string; part: SkillPart } | undefined {
+    const [, name, part] =
+        /^skills\.([a-z0-9]+(?:-[a-z0-9]+)*)\.(description|body)$/.exec(key) ?? [];
+    if (name && (part === 'description' || part === 'body')) return { name, part };
+}
+
+export function isAdminOnlySetting(key: string) {
+    return (
+        Boolean(parseSkillSettingKey(key)) ||
+        adminOnlySettingKeys.some((settingKey) => settingKey === key)
+    );
+}
 
 const configValueSchema = z.union([
     z.boolean(),
     z.number(),
     z.string(),
     z.null(),
-    z.array(matcherSchema),
     z.array(z.string()),
-    z.array(z.record(z.string(), z.string())),
 ]);
 
 const configFieldBase = {
@@ -85,19 +114,8 @@ const configFieldSchema = z.discriminatedUnion('kind', [
     }),
     z.strictObject({
         ...configFieldBase,
-        kind: z.literal('matcher-list'),
-        value: z.array(matcherSchema),
-    }),
-    z.strictObject({
-        ...configFieldBase,
         kind: z.literal('string-list'),
         value: z.array(z.string()),
-    }),
-    z.strictObject({
-        ...configFieldBase,
-        kind: z.literal('object-list'),
-        keys: z.array(z.string()),
-        value: z.array(z.record(z.string(), z.string())),
     }),
 ]);
 
@@ -113,6 +131,12 @@ export const configResponseSchema = z.strictObject({
             title: z.string(),
             type: z.enum(['private', 'group']),
             membership: z.enum(['member', 'not-member', 'unverified']),
+            usage: z.optional(
+                z.strictObject({
+                    costUsd: z.nullable(z.number().check(z.nonnegative())),
+                    lastActiveAt: z.nullable(z.iso.datetime()),
+                }),
+            ),
         }),
     ),
     isAdmin: z.boolean(),
@@ -142,17 +166,10 @@ export const apiErrorSchema = z.strictObject({
     fieldErrors: z.optional(z.record(z.string(), z.string())),
 });
 
-export type Matcher = z.infer<typeof matcherSchema>;
 export type ConfigScope = z.infer<typeof configScopeSchema>;
 export type ConfigChat = z.infer<typeof configResponseSchema>['chats'][number];
 export type ConfigValue = z.infer<typeof configValueSchema>;
 export type ConfigField = z.infer<typeof configFieldSchema>;
-export type ConfigEditor = {
-    [Field in ConfigField as Field['kind']]: Omit<
-        Field,
-        'key' | 'value' | 'overridden' | 'writable' | 'inheritedValue'
-    >;
-}[ConfigField['kind']];
 export type ConfigSelection = Pick<z.infer<typeof configResponseSchema>, 'scope' | 'chatId'>;
 export type ConfigResponse = z.infer<typeof configResponseSchema>;
 export type ConfigOperation = z.infer<typeof updateConfigSchema>['operations'][number];

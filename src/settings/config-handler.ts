@@ -1,9 +1,10 @@
 import { parse, validate } from '@tma.js/init-data-node/web';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { z } from 'zod/mini';
 import {
     isAdminOnlySetting,
     modelKeys,
+    promptKeys,
     updateConfigSchema,
     type ModelKey,
     type ReasoningKey,
@@ -14,12 +15,17 @@ import {
     type ApiErrorResponse,
 } from '../../shared/config-contract';
 import { CONFIG_CONTRACT_VERSION } from '../../shared/config-contract-version';
+import { readChatUsage } from '../bot/budget';
 import type { Db } from '../db/client';
 import { chatMembers, chats } from '../db/schema';
 import { supportedLocales } from '../i18n';
 import {
+    businessInstructionsMaxLength,
+    maxBusinessReplyDelaySeconds,
+    maxHistoryRebuildEvents,
+    maxRandomReplyProbability,
     optionalPromptKeys,
-    promptKeys,
+    type ConfigKey,
     type SettingOperation,
     type Settings,
     type SettingsScope,
@@ -29,6 +35,11 @@ export type TelegramApi = {
     getChatMember(chatId: number, userId: number): Promise<{ status: string; is_member?: boolean }>;
 };
 type SelectField = Extract<ConfigField, { kind: 'select' }>;
+type ConfigPhase = 'models' | 'database' | 'telegram';
+type ConfigTiming = {
+    scope?: ConfigScope | 'launch';
+    measure<T>(phase: ConfigPhase, run: () => PromiseLike<T>): Promise<T>;
+};
 
 export type ConfigHandlerOptions = {
     db: Db;
@@ -36,22 +47,18 @@ export type ConfigHandlerOptions = {
     adminIds: readonly number[];
     settings: Settings;
     api: TelegramApi;
-    memberCacheTtlMs?: number;
     refreshModels?: () => Promise<void>;
     modelDisplay?: () => Pick<SelectField, 'optionLabels' | 'optionDescriptions'>;
     reasoningLevels?: (modelId: string) => readonly string[];
 };
 
-type ChatMember = Awaited<ReturnType<TelegramApi['getChatMember']>>;
-
-const defaultMemberCacheTtlMs = 30_000;
-const memberLookupBatchSize = 8;
-
 function json(body: ConfigResponse | ApiErrorResponse, status = 200) {
     return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
 }
-function error(message: string, status: number) {
-    return json({ contractVersion: CONFIG_CONTRACT_VERSION, message }, status);
+function error(message: string, status: number, fieldErrors?: Record<string, string>) {
+    const body: ApiErrorResponse = { contractVersion: CONFIG_CONTRACT_VERSION, message };
+    if (fieldErrors && Object.keys(fieldErrors).length > 0) body.fieldErrors = fieldErrors;
+    return json(body, status);
 }
 function isScope(value: string | null): value is ConfigScope {
     return value === 'personal' || value === 'private' || value === 'group' || value === 'global';
@@ -68,14 +75,6 @@ function title(info: ConfigChatInfo, id: number) {
     return name || info.username || String(id);
 }
 type ConfigChatInfo = z.infer<typeof chatInfoSchema>;
-function isMember(member: { status: string; is_member?: boolean }) {
-    return (
-        member.status === 'creator' ||
-        member.status === 'administrator' ||
-        member.status === 'member' ||
-        (member.status === 'restricted' && member.is_member === true)
-    );
-}
 
 export function createConfigHandler({
     db,
@@ -83,46 +82,18 @@ export function createConfigHandler({
     adminIds,
     settings,
     api,
-    memberCacheTtlMs = defaultMemberCacheTtlMs,
     refreshModels,
     modelDisplay,
     reasoningLevels,
 }: ConfigHandlerOptions) {
-    const memberCache = new Map<string, { member: ChatMember | null; expiresAt: number }>();
-
-    async function fetchMember(chatId: number, userId: number, bypassCache: boolean) {
-        const key = `${chatId}:${userId}`;
-        const now = Date.now();
-        if (!bypassCache && memberCacheTtlMs > 0) {
-            const cached = memberCache.get(key);
-            if (cached && cached.expiresAt > now) return cached.member;
-        }
-        try {
-            const member = await api.getChatMember(chatId, userId);
-            if (memberCacheTtlMs > 0) {
-                if (memberCache.size > 2000) memberCache.clear();
-                memberCache.set(key, { member, expiresAt: now + memberCacheTtlMs });
-            }
-            return member;
-        } catch {
-            if (memberCacheTtlMs > 0) {
-                memberCache.set(key, {
-                    member: null,
-                    expiresAt: now + Math.min(memberCacheTtlMs, 5_000),
-                });
-            }
-            return null;
-        }
-    }
-
-    async function handle(request: Request): Promise<Response> {
+    async function handle(request: Request, timing: ConfigTiming): Promise<Response> {
         const [scheme, initData] = request.headers.get('authorization')?.split(' ', 2) ?? [];
         if (scheme !== 'tma' || !initData) return error('Unauthorized', 401);
         let userId: number;
         try {
             await validate(initData, botToken, { expiresIn: 86400 });
             const data = parse(initData);
-            if (!data.user || data.auth_date.getTime() > Date.now())
+            if (!data.user || data.auth_date.getTime() > Date.now() + 60_000)
                 return error('Unauthorized', 401);
             userId = data.user.id;
         } catch {
@@ -130,8 +101,6 @@ export function createConfigHandler({
         }
         if (request.method !== 'GET' && request.method !== 'PUT')
             return error('Method not allowed', 405);
-        await refreshModels?.();
-
         let scope: ConfigScope = 'personal';
         let chatId: number | undefined;
         let operations: ReturnType<typeof updateConfigSchema.parse>['operations'] | undefined;
@@ -145,6 +114,7 @@ export function createConfigHandler({
             const result = updateConfigSchema.safeParse(body);
             if (!result.success) return error('Invalid settings request', 400);
             scope = result.data.scope;
+            timing.scope = scope;
             chatId = result.data.chatId;
             operations = result.data.operations;
         } else {
@@ -152,6 +122,7 @@ export function createConfigHandler({
             const requested = query.get('scope');
             if (requested !== null && !isScope(requested)) return error('Invalid scope', 400);
             if (isScope(requested)) scope = requested;
+            timing.scope = requested === null ? 'launch' : scope;
             const rawId = query.get('chatId');
             if (rawId !== null) {
                 chatId = Number(rawId);
@@ -161,49 +132,40 @@ export function createConfigHandler({
         }
 
         const isAdmin = adminIds.includes(userId);
+        if (isAdmin && refreshModels) await timing.measure('models', refreshModels);
+
         const scopes: ConfigScope[] = ['personal', 'private', 'group'];
         if (isAdmin) scopes.push('global');
-        const chatColumns = { id: chats.id, type: chats.type, info: chats.info };
-        const rows = isAdmin
-            ? await db.select(chatColumns).from(chats)
-            : await db
-                  .select(chatColumns)
-                  .from(chatMembers)
-                  .innerJoin(chats, eq(chatMembers.chatId, chats.id))
-                  .where(eq(chatMembers.userId, userId));
+        const rows = await timing.measure('database', () =>
+            db
+                .select({
+                    id: chats.id,
+                    type: chats.type,
+                    info: chats.info,
+                    memberId: chatMembers.userId,
+                })
+                .from(chats)
+                .leftJoin(
+                    chatMembers,
+                    and(eq(chatMembers.chatId, chats.id), eq(chatMembers.userId, userId)),
+                )
+                .where(isAdmin ? undefined : eq(chatMembers.userId, userId)),
+        );
         const available: ConfigChat[] = [];
-        const members = new Map<number, ChatMember>();
-        const groupRows = rows.filter((row) => row.type === 'group' || row.type === 'supergroup');
-
         for (const row of rows) {
-            if (row.type !== 'private' || (!isAdmin && row.id !== userId)) continue;
-            available.push({
-                id: row.id,
-                title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
-                type: 'private',
-                membership: row.id === userId ? 'member' : 'not-member',
-            });
-        }
-        for (let i = 0; i < groupRows.length; i += memberLookupBatchSize) {
-            const batch = groupRows.slice(i, i + memberLookupBatchSize);
-            const results = await Promise.all(
-                batch.map(async (row) => {
-                    const bypass =
-                        request.method === 'PUT' && scope === 'group' && row.id === chatId;
-                    const member = await fetchMember(row.id, userId, bypass);
-                    return { row, member };
-                }),
-            );
-            for (const { row, member } of results) {
-                let membership: ConfigChat['membership'] = 'unverified';
-                if (member) membership = isMember(member) ? 'member' : 'not-member';
-                if (member && membership === 'member') members.set(row.id, member);
-                else if (!isAdmin) continue;
+            if (row.type === 'private' && (isAdmin || row.id === userId)) {
+                available.push({
+                    id: row.id,
+                    title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
+                    type: 'private',
+                    membership: row.id === userId ? 'member' : 'not-member',
+                });
+            } else if (row.type === 'group' || row.type === 'supergroup') {
                 available.push({
                     id: row.id,
                     title: title(z.catch(chatInfoSchema, {}).parse(row.info), row.id),
                     type: 'group',
-                    membership,
+                    membership: row.memberId === null ? 'unverified' : 'member',
                 });
             }
         }
@@ -214,6 +176,18 @@ export function createConfigHandler({
                 type: 'private',
                 membership: 'member',
             });
+        }
+
+        if (isAdmin) {
+            const usage = await timing.measure('database', () =>
+                readChatUsage(
+                    db,
+                    available.map((chat) => chat.id),
+                ),
+            );
+            for (const chat of available) {
+                chat.usage = usage.get(chat.id) ?? { costUsd: null, lastActiveAt: null };
+            }
         }
 
         let target: SettingsScope;
@@ -249,8 +223,18 @@ export function createConfigHandler({
             }
             if (!available.some((chat) => chat.type === 'group' && chat.id === chatId))
                 return error('Forbidden', 403);
-            const member = members.get(chatId);
-            writable = member?.status === 'creator' || member?.status === 'administrator';
+            if (!isAdmin) {
+                const groupId = chatId;
+                try {
+                    const member = await timing.measure('telegram', () =>
+                        api.getChatMember(groupId, userId),
+                    );
+                    if (member.status !== 'creator' && member.status !== 'administrator')
+                        return error('Forbidden', 403);
+                } catch {
+                    return error('Forbidden', 403);
+                }
+            }
             target = { scope: 'chat', chatId };
         }
 
@@ -260,27 +244,37 @@ export function createConfigHandler({
             for (const operation of operations) {
                 if (!isAdmin && isAdminOnlySetting(operation.key)) return error('Forbidden', 403);
                 const parsed = settings.parseOperation(target, operation);
-                if (!parsed.ok) return error(parsed.error, parsed.status);
+                if (!parsed.ok) {
+                    return error(
+                        parsed.error,
+                        parsed.status,
+                        parsed.status === 400 ? { [operation.key]: parsed.error } : undefined,
+                    );
+                }
                 validated.push(parsed.operation);
             }
-            await settings.apply(target, validated);
+            await timing.measure('database', () => settings.apply(target, validated));
         }
 
-        const current = await settings.readAll(target);
-        const prompts: ConfigField[] = promptKeys.map((key) => {
-            const field: Extract<ConfigField, { kind: 'text' }> = {
-                key,
-                kind: 'text',
-                multiline: true,
-                maxLength: 32000,
-                ...current.get(key),
-                writable,
-            };
-            if (optionalPromptKeys.has(key)) field.optional = true;
-            return field;
-        });
+        const current = await timing.measure('database', () => settings.readAll(target));
+        function field<K extends ConfigKey>(key: K) {
+            return { key, ...current.get(key), writable };
+        }
+        function promptSettings(): ConfigField[] {
+            return promptKeys.map((key) => {
+                const prompt: Extract<ConfigField, { kind: 'text' }> = {
+                    ...field(key),
+                    kind: 'text',
+                    multiline: true,
+                    maxLength: 32000,
+                };
+                if (optionalPromptKeys.has(key)) prompt.optional = true;
+                return prompt;
+            });
+        }
         function modelSettings(): SelectField[] {
             const models = settings.models;
+            const imageModels = settings.imageModels;
             const display = modelDisplay?.();
             const optionsByModel = Object.fromEntries(
                 models.map((id) => {
@@ -289,9 +283,27 @@ export function createConfigHandler({
                 }),
             );
 
+            function displayFor(
+                options: readonly string[],
+            ): Pick<SelectField, 'optionLabels' | 'optionDescriptions'> {
+                if (!display) return {};
+                const allowed = new Set(options);
+                function pick(record?: Record<string, string>) {
+                    if (!record) return undefined;
+                    const entries = Object.entries(record).filter(([key]) => allowed.has(key));
+                    return entries.length ? Object.fromEntries(entries) : undefined;
+                }
+                const result: Pick<SelectField, 'optionLabels' | 'optionDescriptions'> = {};
+                const optionLabels = pick(display.optionLabels);
+                const optionDescriptions = pick(display.optionDescriptions);
+                if (optionLabels) result.optionLabels = optionLabels;
+                if (optionDescriptions) result.optionDescriptions = optionDescriptions;
+                return result;
+            }
+
             function reasoningField(key: ReasoningKey, model: ModelKey): SelectField {
                 return {
-                    key,
+                    ...field(key),
                     kind: 'select',
                     options: optionsByModel[current.get(model).value] ?? [],
                     optionsByModel,
@@ -305,119 +317,91 @@ export function createConfigHandler({
                         xhigh: 'Extra high',
                         max: 'Maximum',
                     },
-                    ...current.get(key),
-                    writable,
                 };
             }
 
             return [
-                ...modelKeys.map((key): SelectField => ({
-                    key,
-                    kind: 'select',
-                    options: models,
-                    ...display,
-                    ...current.get(key),
-                    writable,
-                })),
+                ...modelKeys.map((key): SelectField => {
+                    const options = key === 'ai.stickerDescriptionModel' ? imageModels : models;
+                    return {
+                        ...field(key),
+                        kind: 'select',
+                        options,
+                        ...displayFor(options),
+                    };
+                }),
                 reasoningField('ai.reasoningLevel', 'ai.model'),
                 reasoningField('ai.characterNamesReasoningLevel', 'ai.characterNamesModel'),
             ];
         }
-        const fields: ConfigField[] = [
-            ...(isAdmin
-                ? [
-                      ...modelSettings(),
-                      {
-                          key: 'shellEnabled',
-                          kind: 'boolean' as const,
-                          ...current.get('shellEnabled'),
-                          writable,
-                      },
-                  ]
-                : []),
-            ...prompts,
-            {
-                key: 'locale',
-                kind: 'select',
-                options: [...supportedLocales],
-                ...current.get('locale'),
-                writable,
-            },
-            {
-                key: 'hateMode',
-                kind: 'boolean',
-                ...current.get('hateMode'),
-                writable,
-            },
-            ...(scope === 'personal'
-                ? []
-                : ([
-                      {
-                          key: 'javascriptEnabled',
-                          kind: 'boolean',
-                          ...current.get('javascriptEnabled'),
-                          writable,
-                      },
-                      {
-                          key: 'names',
-                          kind: 'string-list',
-                          ...current.get('names'),
-                          writable,
-                      },
-                      {
-                          key: 'tendToReply',
-                          kind: 'string-list',
-                          ...current.get('tendToReply'),
-                          writable,
-                      },
-                      {
-                          key: 'randomReplyProbability',
-                          kind: 'range',
-                          min: 0,
-                          max: 100,
-                          step: 1,
-                          unit: '%',
-                          ...current.get('randomReplyProbability'),
-                          writable,
-                      },
-                      {
-                          key: 'tendToReplyProbability',
-                          kind: 'range',
-                          min: 0,
-                          max: 100,
-                          step: 1,
-                          unit: '%',
-                          ...current.get('tendToReplyProbability'),
-                          writable,
-                      },
-                      {
-                          key: 'tendToIgnoreProbability',
-                          kind: 'range',
-                          min: 0,
-                          max: 100,
-                          step: 1,
-                          unit: '%',
-                          ...current.get('tendToIgnoreProbability'),
-                          writable,
-                      },
-                  ] satisfies ConfigField[])),
-            ...(scope === 'global'
-                ? ([
-                      {
-                          key: 'whitelistEnabled',
-                          kind: 'boolean',
-                          ...current.get('whitelistEnabled'),
-                          writable,
-                      },
-                      {
-                          key: 'allowedChatIds',
-                          kind: 'string-list',
-                          ...current.get('allowedChatIds'),
-                          writable,
-                      },
-                  ] satisfies ConfigField[])
-                : []),
-        ];
+        const fields: ConfigField[] = [];
+        if (isAdmin) {
+            fields.push(...modelSettings(), { ...field('shellEnabled'), kind: 'boolean' });
+            if (scope !== 'personal')
+                fields.push({ ...field('javascriptEnabled'), kind: 'boolean' });
+            fields.push(...promptSettings());
+        }
+        if (scope === 'global')
+            fields.push(...(await timing.measure('database', settings.skillFields)));
+        if (scope === 'personal') {
+            fields.push(
+                {
+                    ...field('ai.businessInstructions'),
+                    kind: 'text',
+                    multiline: true,
+                    optional: true,
+                    maxLength: businessInstructionsMaxLength,
+                },
+                {
+                    ...field('ai.businessReplyDelaySeconds'),
+                    kind: 'range',
+                    min: 0,
+                    max: maxBusinessReplyDelaySeconds,
+                    step: 1,
+                    unit: ' s',
+                },
+            );
+        }
+        fields.push(
+            { ...field('locale'), kind: 'select', options: [...supportedLocales] },
+            { ...field('hateMode'), kind: 'boolean' },
+        );
+        if (scope !== 'personal') {
+            const probability = { kind: 'range', min: 0, max: 100, step: 1, unit: '%' } as const;
+            fields.push(
+                { ...field('names'), kind: 'string-list' },
+                { ...field('tendToReply'), kind: 'string-list' },
+                {
+                    ...field('randomReplyProbability'),
+                    ...probability,
+                    max: maxRandomReplyProbability,
+                    step: 0.1,
+                },
+                { ...field('tendToReplyProbability'), ...probability },
+                { ...field('tendToIgnoreProbability'), ...probability },
+            );
+        }
+        if (scope === 'global') {
+            fields.push(
+                {
+                    ...field('ai.contextRotationPercent'),
+                    kind: 'range',
+                    min: 1,
+                    max: 100,
+                    step: 1,
+                    unit: '%',
+                },
+                {
+                    ...field('ai.historyRebuildEvents'),
+                    kind: 'number',
+                    min: 0,
+                    max: maxHistoryRebuildEvents,
+                    step: 1,
+                },
+                { ...field('whitelistEnabled'), kind: 'boolean' },
+                { ...field('allowedChatIds'), kind: 'string-list' },
+            );
+        }
 
         const response: ConfigResponse = {
             contractVersion: CONFIG_CONTRACT_VERSION,
@@ -431,10 +415,35 @@ export function createConfigHandler({
         return json(response);
     }
     return async (request: Request): Promise<Response> => {
+        const started = performance.now();
+        const phasesMs: Partial<Record<ConfigPhase, number>> = {};
+        const timing: ConfigTiming = {
+            async measure<T>(phase: ConfigPhase, run: () => PromiseLike<T>) {
+                const start = performance.now();
+                try {
+                    return await run();
+                } finally {
+                    phasesMs[phase] = (phasesMs[phase] ?? 0) + (performance.now() - start);
+                }
+            },
+        };
+        let response: Response;
         try {
-            return await handle(request);
+            response = await handle(request, timing);
         } catch {
-            return error('Settings unavailable', 500);
+            response = error('Settings unavailable', 500);
         }
+        console.log(
+            '/api/config',
+            JSON.stringify({
+                method:
+                    request.method === 'GET' || request.method === 'PUT' ? request.method : 'other',
+                scope: timing.scope,
+                status: response.status,
+                totalMs: performance.now() - started,
+                phasesMs,
+            }),
+        );
+        return response;
     };
 }

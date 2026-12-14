@@ -1,18 +1,30 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray, or } from 'drizzle-orm';
 import { z } from 'zod';
+import {
+    modelKeys,
+    parseSkillSettingKey,
+    promptKeys,
+    skillSettingKey,
+    type ConfigField,
+    type SkillSettingKey,
+} from '../../shared/config-contract';
+import { defaultPersonality } from '../agent';
+import { skillLength, skillParts, skillText, type SkillSource } from '../agent/skills';
 import type { Db } from '../db/client';
 import * as schema from '../db/schema';
-import { defaultPersonality } from '../agent';
 import { supportedLocales } from '../i18n';
 
 export type SettingsScope =
     { scope: 'global' } | { scope: 'chat'; chatId: number } | { scope: 'user'; userId: number };
 export type SettingsOptions = {
     models: readonly string[] | (() => readonly string[]);
+    imageModels?: readonly string[] | (() => readonly string[]);
     defaultModel: string;
+    defaultStickerDescriptionModel?: string;
     defaultShellEnabled?: boolean;
     defaultWhitelistEnabled?: boolean;
     defaultAllowedChatIds?: readonly string[];
+    bundledSkills?: SkillSource['bundled'];
 };
 const reasoningLevelSchema = z.enum([
     'default',
@@ -32,30 +44,26 @@ export const promptDefaults = {
     'ai.commentsPromptAddition': '',
     'ai.hateModePrompt': 'Be a playful hater in this chat.',
     'ai.finalPrompt': '',
-    'ai.chatActionsToolDescription': '',
     startMessage: 'Привет! Я Слюша.',
 } as const;
-export const promptKeys = [
-    'ai.prompt',
-    'ai.prePrompt',
-    'ai.privateChatPromptAddition',
-    'ai.groupChatPromptAddition',
-    'ai.commentsPromptAddition',
-    'ai.hateModePrompt',
-    'ai.finalPrompt',
-    'ai.chatActionsToolDescription',
-    'startMessage',
-] as const;
 export const optionalPromptKeys = new Set<PromptKey>([
     'ai.prePrompt',
     'ai.privateChatPromptAddition',
     'ai.groupChatPromptAddition',
     'ai.commentsPromptAddition',
     'ai.finalPrompt',
-    'ai.chatActionsToolDescription',
 ]);
 export type PromptKey = (typeof promptKeys)[number];
-export const globalOnlyConfigKeys = ['whitelistEnabled', 'allowedChatIds'] as const;
+export const businessInstructionsMaxLength = 4000;
+export const maxBusinessReplyDelaySeconds = 600;
+export const maxHistoryRebuildEvents = 200;
+export const maxRandomReplyProbability = 5;
+export const globalOnlyConfigKeys = [
+    'ai.contextRotationPercent',
+    'ai.historyRebuildEvents',
+    'whitelistEnabled',
+    'allowedChatIds',
+] as const;
 const globalOnlyConfigKeySet = new Set<string>(globalOnlyConfigKeys);
 export const chatOnlyConfigKeys = [
     'javascriptEnabled',
@@ -71,7 +79,10 @@ export const configKeys = [
     'ai.reasoningLevel',
     'ai.characterNamesModel',
     'ai.characterNamesReasoningLevel',
+    'ai.stickerDescriptionModel',
     ...promptKeys,
+    'ai.businessInstructions',
+    'ai.businessReplyDelaySeconds',
     'locale',
     'hateMode',
     'shellEnabled',
@@ -79,35 +90,16 @@ export const configKeys = [
     ...globalOnlyConfigKeys,
 ] as const;
 export type ConfigKey = (typeof configKeys)[number];
-export type SettingValues = {
-    'ai.model': string;
-    'ai.reasoningLevel': z.infer<typeof reasoningLevelSchema>;
-    'ai.characterNamesModel': string;
-    'ai.characterNamesReasoningLevel': z.infer<typeof reasoningLevelSchema>;
-    'ai.prompt': string;
-    'ai.prePrompt': string;
-    'ai.privateChatPromptAddition': string;
-    'ai.groupChatPromptAddition': string;
-    'ai.commentsPromptAddition': string;
-    'ai.hateModePrompt': string;
-    'ai.finalPrompt': string;
-    'ai.chatActionsToolDescription': string;
-    startMessage: string;
-    locale: (typeof supportedLocales)[number];
-    hateMode: boolean;
-    shellEnabled: boolean;
-    javascriptEnabled: boolean;
-    randomReplyProbability: number;
-    tendToReplyProbability: number;
-    tendToIgnoreProbability: number;
-    names: string[];
-    tendToReply: string[];
-    whitelistEnabled: boolean;
-    allowedChatIds: string[];
-};
+const personalOnlyConfigErrors = new Map<ConfigKey, string>([
+    ['ai.businessInstructions', 'Secretary instructions are a personal setting'],
+    ['ai.businessReplyDelaySeconds', 'Takeover delay is a personal setting'],
+]);
+export type SettingValues = z.infer<ReturnType<typeof createSettingSchema>>;
 export type SettingOperation =
     | { [K in ConfigKey]: { key: K; value: SettingValues[K] } }[ConfigKey]
-    | { key: ConfigKey; reset: true };
+    | { key: ConfigKey; reset: true }
+    | { key: SkillSettingKey; value: string }
+    | { key: SkillSettingKey; reset: true };
 export type ModelOperation = SettingOperation;
 
 const names = [
@@ -127,39 +119,49 @@ const names = [
     'слюшаня',
 ];
 
-export function createSettings(db: Db, options: SettingsOptions) {
-    function availableModels() {
-        return typeof options.models === 'function' ? [...options.models()] : [...options.models];
-    }
-    if (!availableModels().includes(options.defaultModel))
-        throw new Error('Default model is not available');
-    const settingSchema = z.object({
-        'ai.model': z
-            .string()
-            .refine((model) => availableModels().includes(model), 'Invalid model'),
+function createSettingSchema(
+    availableModels: () => string[],
+    availableImageModels: () => string[],
+) {
+    const model = z.string().refine((id) => availableModels().includes(id), 'Invalid model');
+    const phrases = z.array(z.string().trim().min(1).max(256)).max(256);
+    const prompt = z.string().max(32000);
+
+    return z.object({
+        'ai.model': model,
         'ai.reasoningLevel': reasoningLevelSchema,
-        'ai.characterNamesModel': z
-            .string()
-            .refine((model) => availableModels().includes(model), 'Invalid model'),
+        'ai.characterNamesModel': model,
         'ai.characterNamesReasoningLevel': reasoningLevelSchema,
-        'ai.prompt': z.string().max(32000),
-        'ai.prePrompt': z.string().max(32000),
-        'ai.privateChatPromptAddition': z.string().max(32000),
-        'ai.groupChatPromptAddition': z.string().max(32000),
-        'ai.commentsPromptAddition': z.string().max(32000),
-        'ai.hateModePrompt': z.string().max(32000),
-        'ai.finalPrompt': z.string().max(32000),
-        'ai.chatActionsToolDescription': z.string().max(32000),
-        startMessage: z.string().max(32000),
+        'ai.stickerDescriptionModel': z
+            .string()
+            .refine(
+                (model) =>
+                    model === ''
+                        ? availableImageModels().length === 0
+                        : availableImageModels().includes(model),
+                'Invalid model',
+            ),
+        'ai.businessInstructions': z.string().max(businessInstructionsMaxLength).trim(),
+        'ai.businessReplyDelaySeconds': z.number().int().min(0).max(maxBusinessReplyDelaySeconds),
+        'ai.prompt': prompt,
+        'ai.prePrompt': prompt,
+        'ai.privateChatPromptAddition': prompt,
+        'ai.groupChatPromptAddition': prompt,
+        'ai.commentsPromptAddition': prompt,
+        'ai.hateModePrompt': prompt,
+        'ai.finalPrompt': prompt,
+        startMessage: prompt,
         locale: z.enum(supportedLocales),
         hateMode: z.boolean(),
         shellEnabled: z.boolean(),
         javascriptEnabled: z.boolean(),
-        randomReplyProbability: z.number().min(0).max(100),
+        randomReplyProbability: z.number().min(0).max(maxRandomReplyProbability),
         tendToReplyProbability: z.number().min(0).max(100),
         tendToIgnoreProbability: z.number().min(0).max(100),
-        names: z.array(z.string().trim().min(1).max(256)).max(256),
-        tendToReply: z.array(z.string().trim().min(1).max(256)).max(256),
+        names: phrases,
+        tendToReply: phrases,
+        'ai.contextRotationPercent': z.number().int().min(1).max(100),
+        'ai.historyRebuildEvents': z.number().int().min(0).max(maxHistoryRebuildEvents),
         whitelistEnabled: z.boolean(),
         allowedChatIds: z
             .array(
@@ -175,6 +177,32 @@ export function createSettings(db: Db, options: SettingsOptions) {
             .max(1000)
             .transform((items) => [...new Set(items)]),
     });
+}
+
+export function createSettings(db: Db, options: SettingsOptions) {
+    function availableModels() {
+        return typeof options.models === 'function' ? [...options.models()] : [...options.models];
+    }
+    function availableImageModels() {
+        if (!options.imageModels) return availableModels();
+        return typeof options.imageModels === 'function'
+            ? [...options.imageModels()]
+            : [...options.imageModels];
+    }
+    if (!availableModels().includes(options.defaultModel))
+        throw new Error('Default model is not available');
+    const initialImageModels = availableImageModels();
+    const defaultStickerDescriptionModel =
+        options.defaultStickerDescriptionModel ??
+        (initialImageModels.includes(options.defaultModel)
+            ? options.defaultModel
+            : (initialImageModels[0] ?? ''));
+    if (
+        options.defaultStickerDescriptionModel !== undefined &&
+        !initialImageModels.includes(options.defaultStickerDescriptionModel)
+    )
+        throw new Error('Default sticker description model is not available');
+    const settingSchema = createSettingSchema(availableModels, availableImageModels);
     const parsedDefaultAllowedChatIds = settingSchema.shape.allowedChatIds.parse(
         options.defaultAllowedChatIds ?? [],
     );
@@ -183,7 +211,10 @@ export function createSettings(db: Db, options: SettingsOptions) {
         'ai.reasoningLevel': 'default',
         'ai.characterNamesModel': options.defaultModel,
         'ai.characterNamesReasoningLevel': 'default',
+        'ai.stickerDescriptionModel': defaultStickerDescriptionModel,
         ...promptDefaults,
+        'ai.businessInstructions': '',
+        'ai.businessReplyDelaySeconds': 40,
         locale: 'ru',
         hateMode: false,
         shellEnabled: options.defaultShellEnabled ?? true,
@@ -193,9 +224,52 @@ export function createSettings(db: Db, options: SettingsOptions) {
         tendToIgnoreProbability: 90,
         names,
         tendToReply: ['лучшая девочка', 'лучший бот'],
+        'ai.contextRotationPercent': 40,
+        'ai.historyRebuildEvents': 40,
         whitelistEnabled: options.defaultWhitelistEnabled ?? parsedDefaultAllowedChatIds.length > 0,
         allowedChatIds: parsedDefaultAllowedChatIds,
     };
+
+    const configKeySchema = z.enum(configKeys);
+    const bundled = options.bundledSkills ?? [];
+    const skillNames = new Set(bundled.map((skill) => skill.name));
+
+    async function readSkillOverrides(keys: readonly SkillSettingKey[]) {
+        const overrides = new Map<string, string>();
+        if (keys.length === 0) return overrides;
+        const rows = await db
+            .select({ key: schema.settings.key, value: schema.settings.value })
+            .from(schema.settings)
+            .where(and(matchesScope({ scope: 'global' }), inArray(schema.settings.key, keys)));
+        for (const { key, value } of rows) {
+            const field = parseSkillSettingKey(key);
+            if (!field) continue;
+            const parsed = skillText[field.part].safeParse(value);
+            if (parsed.success) overrides.set(key, parsed.data);
+        }
+        return overrides;
+    }
+
+    async function skillFields(): Promise<ConfigField[]> {
+        const fields = bundled.flatMap((skill) =>
+            skillParts.map((part) => ({
+                part,
+                key: skillSettingKey(skill.name, part),
+                fallback: skill[part],
+            })),
+        );
+        const overrides = await readSkillOverrides(fields.map(({ key }) => key));
+        return fields.map(({ key, part, fallback }) => ({
+            key,
+            kind: 'text',
+            value: overrides.get(key) ?? fallback,
+            inheritedValue: fallback,
+            overridden: overrides.has(key),
+            maxLength: skillLength[part],
+            multiline: part === 'body',
+            writable: true,
+        }));
+    }
 
     function identity(target: SettingsScope) {
         if (target.scope === 'global') return { scope: 'global', scopeId: 'global' };
@@ -203,34 +277,61 @@ export function createSettings(db: Db, options: SettingsOptions) {
         return { scope: 'user', scopeId: String(target.userId) };
     }
 
-    async function overrides(target: SettingsScope) {
-        const id = identity(target);
-        const rows = await db
-            .select()
-            .from(schema.settings)
-            .where(
-                and(eq(schema.settings.scope, id.scope), eq(schema.settings.scopeId, id.scopeId)),
-            );
-        const valid: [ConfigKey, unknown][] = [];
+    function scopeError(scope: SettingsScope['scope'], key: ConfigKey) {
+        if (scope !== 'global' && globalOnlyConfigKeySet.has(key))
+            return 'Setting is only configurable in global scope';
+        if (scope === 'user' && chatOnlyConfigKeySet.has(key))
+            return key === 'javascriptEnabled'
+                ? 'JavaScript is a chat setting'
+                : 'Setting is only configurable in chat or global scope';
+        if (scope !== 'user') return personalOnlyConfigErrors.get(key);
+    }
+
+    function parseScopeRows(
+        scope: SettingsScope['scope'],
+        rows: readonly { key: string; value: unknown }[],
+    ): Partial<SettingValues> {
+        const result: Partial<SettingValues> = {};
         for (const row of rows) {
-            const keyResult = z.enum(configKeys).safeParse(row.key);
+            const keyResult = configKeySchema.safeParse(row.key);
             if (!keyResult.success) continue;
-            const valueResult = settingSchema.shape[keyResult.data].safeParse(row.value);
+            const key = keyResult.data;
+            if (scopeError(scope, key)) continue;
+            const valueResult = settingSchema.shape[key].safeParse(row.value);
             if (!valueResult.success) continue;
-            valid.push([keyResult.data, valueResult.data]);
+            // SAFETY: valueResult.data was validated by settingSchema.shape[key] for this ConfigKey.
+            (result as Record<ConfigKey, SettingValues[ConfigKey] | undefined>)[key] =
+                valueResult.data;
         }
-        return settingSchema.partial().parse(Object.fromEntries(valid));
+        return result;
+    }
+
+    function matchesScope(target: SettingsScope) {
+        const { scope, scopeId } = identity(target);
+        return and(eq(schema.settings.scope, scope), eq(schema.settings.scopeId, scopeId));
+    }
+
+    async function loadScopes(...targets: Exclude<SettingsScope, { scope: 'global' }>[]) {
+        const rows = await db
+            .select({
+                scope: schema.settings.scope,
+                key: schema.settings.key,
+                value: schema.settings.value,
+            })
+            .from(schema.settings)
+            .where(or(matchesScope({ scope: 'global' }), ...targets.map(matchesScope)));
+        return (scope: SettingsScope['scope']) =>
+            parseScopeRows(
+                scope,
+                rows.filter((row) => row.scope === scope),
+            );
     }
 
     async function readAll(target: SettingsScope) {
-        const [global, own] = await Promise.all([
-            target.scope === 'global'
-                ? Promise.resolve<Partial<SettingValues>>({})
-                : overrides({ scope: 'global' }),
-            overrides(target),
-        ]);
-        const inherited: SettingValues =
-            target.scope === 'global' ? defaults : { ...defaults, ...global };
+        const global = target.scope === 'global';
+        const overrides = global ? await loadScopes() : await loadScopes(target);
+        const inherited = global ? defaults : { ...defaults, ...overrides('global') };
+        const own = overrides(target.scope);
         const effective: SettingValues = { ...inherited, ...own };
         return {
             get<K extends ConfigKey>(key: K) {
@@ -258,11 +359,10 @@ export function createSettings(db: Db, options: SettingsOptions) {
     }
 
     async function resolve(chatId: number, userId: number) {
-        const [global, chat, user] = await Promise.all([
-            overrides({ scope: 'global' }),
-            overrides({ scope: 'chat', chatId }),
-            overrides({ scope: 'user', userId }),
-        ]);
+        const overrides = await loadScopes({ scope: 'chat', chatId }, { scope: 'user', userId });
+        const global = overrides('global');
+        const chat = overrides('chat');
+        const user = overrides('user');
         const values = { ...defaults, ...global, ...chat, ...user };
         const chatShell = chat.shellEnabled ?? global.shellEnabled ?? defaults.shellEnabled;
         values.shellEnabled = chatShell && (user.shellEnabled ?? true);
@@ -275,8 +375,29 @@ export function createSettings(db: Db, options: SettingsOptions) {
         const global = await readAll({ scope: 'global' });
         const enabled = global.get('whitelistEnabled').value;
         const allowed = global.get('allowedChatIds').value;
-        if (!enabled && allowed.length === 0) return true;
+        if (!enabled) return true;
         return allowed.includes(String(chatId));
+    }
+
+    async function write(
+        store: Pick<Db, 'insert' | 'delete'>,
+        target: SettingsScope,
+        key: SettingOperation['key'],
+        value: SettingValues[ConfigKey] | undefined,
+    ) {
+        if (value === undefined) {
+            await store
+                .delete(schema.settings)
+                .where(and(matchesScope(target), eq(schema.settings.key, key)));
+            return;
+        }
+        await store
+            .insert(schema.settings)
+            .values({ ...identity(target), key, value })
+            .onConflictDoUpdate({
+                target: [schema.settings.scope, schema.settings.scopeId, schema.settings.key],
+                set: { value },
+            });
     }
 
     async function setOption<K extends ConfigKey>(
@@ -284,45 +405,40 @@ export function createSettings(db: Db, options: SettingsOptions) {
         key: K,
         value: SettingValues[K],
     ) {
-        if (target.scope !== 'global' && globalOnlyConfigKeySet.has(key))
-            throw new Error('Setting is only configurable in global scope');
-        if (target.scope === 'user' && key === 'javascriptEnabled')
-            throw new Error('JavaScript is a chat setting');
-        const validated = settingSchema.shape[key].parse(value);
-        const id = identity(target);
-        await db
-            .insert(schema.settings)
-            .values({ ...id, key, value: validated })
-            .onConflictDoUpdate({
-                target: [schema.settings.scope, schema.settings.scopeId, schema.settings.key],
-                set: { value: validated },
-            });
+        const error = scopeError(target.scope, key);
+        if (error) throw new Error(error);
+        await write(db, target, key, settingSchema.shape[key].parse(value));
     }
 
-    async function resetOption(target: SettingsScope, key: ConfigKey) {
-        const id = identity(target);
-        await db
-            .delete(schema.settings)
-            .where(
-                and(
-                    eq(schema.settings.scope, id.scope),
-                    eq(schema.settings.scopeId, id.scopeId),
-                    eq(schema.settings.key, key),
-                ),
-            );
+    function resetOption(target: SettingsScope, key: ConfigKey) {
+        return write(db, target, key, undefined);
     }
 
     function parseOperation(
         target: SettingsScope,
         operation: { key: string; value?: unknown; reset?: true },
     ): { ok: true; operation: SettingOperation } | { ok: false; error: string; status: 400 | 403 } {
-        const keyResult = z.enum(configKeys).safeParse(operation.key);
+        const skill = parseSkillSettingKey(operation.key);
+        if (skill) {
+            if (target.scope !== 'global') return { ok: false, error: 'Forbidden', status: 403 };
+            if (!skillNames.has(skill.name))
+                return { ok: false, error: 'Unknown skill', status: 400 };
+            const key = skillSettingKey(skill.name, skill.part);
+            if (operation.reset) return { ok: true, operation: { key, reset: true } };
+            const parsed = skillText[skill.part].safeParse(operation.value);
+            if (!parsed.success) {
+                const error =
+                    skill.part === 'description'
+                        ? `Enter a one-line description up to ${skillLength.description} characters.`
+                        : `Enter Markdown up to ${skillLength.body} characters.`;
+                return { ok: false, error, status: 400 };
+            }
+            return { ok: true, operation: { key, value: parsed.data } };
+        }
+        const keyResult = configKeySchema.safeParse(operation.key);
         if (!keyResult.success) return { ok: false, error: 'Unknown setting', status: 400 };
         const key = keyResult.data;
-        if (target.scope !== 'global' && globalOnlyConfigKeySet.has(key)) {
-            return { ok: false, error: 'Forbidden', status: 403 };
-        }
-        if (target.scope === 'user' && chatOnlyConfigKeySet.has(key)) {
+        if (scopeError(target.scope, key)) {
             return { ok: false, error: 'Forbidden', status: 403 };
         }
         if (operation.reset) {
@@ -330,10 +446,9 @@ export function createSettings(db: Db, options: SettingsOptions) {
         }
         const parsed = settingSchema.shape[key].safeParse(operation.value);
         if (!parsed.success) {
-            const message =
-                key === 'ai.model' || key === 'ai.characterNamesModel'
-                    ? 'Invalid model'
-                    : 'Invalid setting';
+            const message = modelKeys.some((model) => model === key)
+                ? 'Invalid model'
+                : 'Invalid setting';
             return { ok: false, error: message, status: 400 };
         }
         // SAFETY: parsed.data is validated by settingSchema.shape[key].
@@ -341,40 +456,19 @@ export function createSettings(db: Db, options: SettingsOptions) {
     }
 
     async function apply(target: SettingsScope, operations: readonly SettingOperation[]) {
-        const id = identity(target);
-        const validated: SettingOperation[] = [];
-
-        for (const operation of operations) {
+        const validated = operations.map((operation) => {
             const result = parseOperation(target, operation);
             if (!result.ok) throw new Error(result.error);
-            validated.push(result.operation);
-        }
-
+            return result.operation;
+        });
         await db.transaction(async (tx) => {
             for (const operation of validated) {
-                if ('reset' in operation) {
-                    await tx
-                        .delete(schema.settings)
-                        .where(
-                            and(
-                                eq(schema.settings.scope, id.scope),
-                                eq(schema.settings.scopeId, id.scopeId),
-                                eq(schema.settings.key, operation.key),
-                            ),
-                        );
-                } else {
-                    await tx
-                        .insert(schema.settings)
-                        .values({ ...id, key: operation.key, value: operation.value })
-                        .onConflictDoUpdate({
-                            target: [
-                                schema.settings.scope,
-                                schema.settings.scopeId,
-                                schema.settings.key,
-                            ],
-                            set: { value: operation.value },
-                        });
-                }
+                await write(
+                    tx,
+                    target,
+                    operation.key,
+                    'reset' in operation ? undefined : operation.value,
+                );
             }
         });
     }
@@ -383,6 +477,11 @@ export function createSettings(db: Db, options: SettingsOptions) {
         get models() {
             return availableModels();
         },
+        get imageModels() {
+            return availableImageModels();
+        },
+        skills: { bundled, readOverrides: readSkillOverrides } satisfies SkillSource,
+        skillFields,
         resolve,
         read,
         readAll,

@@ -5,6 +5,7 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { createAgentSessions, PostgresStorage } from './agent';
 import { createOpenCodeCatalog } from './agent/models';
 import type { ReminderActions } from './agent/reminders';
+import { loadBundledSkills } from './agent/skills';
 import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
 import { createAgentActions, createConversationHandler } from './bot/conversation';
@@ -130,10 +131,15 @@ await catalog.refresh();
 const defaultModel = process.env.DEFAULT_MODEL ?? 'deepseek-v4.1-flash';
 const imageModels = catalog.imageModels;
 const defaultWhitelistEnabled =
-    process.env.WHITELIST_ENABLED === 'true' || defaultAllowedChatIds.length > 0;
+    process.env.WHITELIST_ENABLED === undefined
+        ? defaultAllowedChatIds.length > 0
+        : process.env.WHITELIST_ENABLED === 'true';
 const settings = createSettings(db, {
+    bundledSkills: await loadBundledSkills(),
     models: () => catalog.modelIds(),
+    imageModels: () => [...catalog.imageModels],
     defaultModel,
+    defaultStickerDescriptionModel: process.env.DEFAULT_STICKER_DESCRIPTION_MODEL,
     defaultShellEnabled: sandboxEnabled,
     defaultWhitelistEnabled,
     defaultAllowedChatIds,
