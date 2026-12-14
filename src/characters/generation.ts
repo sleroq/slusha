@@ -10,6 +10,7 @@ const usageSchema = z.object({
     input: z.number().int().nonnegative(),
     output: z.number().int().nonnegative(),
     cacheRead: z.number().int().nonnegative(),
+    cost: z.object({ total: z.number().nonnegative() }).optional(),
 });
 const responseSchema = z.object({
     names: z.array(z.string().trim().min(1).max(256)).min(1).max(40),

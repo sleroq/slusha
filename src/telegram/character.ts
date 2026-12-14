@@ -1,12 +1,21 @@
 import { eq } from 'drizzle-orm';
-import { InlineKeyboard, type Api } from 'grammy';
+import { GrammyError, InlineKeyboard, type Api } from 'grammy';
 import type { CallbackQuery, InlineQuery, InlineQueryResultArticle } from 'grammy/types';
 import { pageSize, type Characters } from '../characters';
 import type { Db } from '../db/client';
 import { chats } from '../db/schema';
 import { t } from '../i18n';
 import type { Settings } from '../settings';
-import { createTelegramDelivery } from './delivery';
+import { createTelegramDelivery, telegramThreadOptions } from './delivery';
+
+async function answerBestEffort(work: () => Promise<unknown>) {
+    try {
+        await work();
+    } catch (error) {
+        if (error instanceof GrammyError && error.error_code === 400) return;
+        throw error;
+    }
+}
 
 export function callbackChatId(data: string | undefined) {
     const match = /^set (-?\d+) (?:default|\d+)$/.exec(data ?? '');
@@ -33,26 +42,28 @@ function keyboard(locale: string, chatId: number, selectedId?: number) {
 export function createCharacterHandler({
     db,
     api,
+    delivery: providedDelivery,
     characters,
     settings,
     adminIds,
 }: {
     db: Db;
     api: Api;
+    delivery?: ReturnType<typeof createTelegramDelivery>;
     characters?: Characters;
     settings?: Settings;
     adminIds: readonly number[];
 }) {
-    const delivery = createTelegramDelivery(db, api);
+    const delivery = providedDelivery ?? createTelegramDelivery(db, api);
 
     async function localeFor(chatId: number, userId: number) {
         if (!settings) return 'en';
         return (await settings.resolve(chatId, userId)).locale;
     }
 
-    async function current(chatId: number, userId = 0, topicId = 0) {
+    async function current(chatId: number, userId = 0, topicId = 0, isTopicMessage = false) {
         const locale = await localeFor(chatId, userId);
-        const topicOptions = topicId ? { message_thread_id: topicId } : undefined;
+        const topicOptions = telegramThreadOptions(topicId, isTopicMessage);
         if (!characters)
             return delivery.send(chatId, t(locale, 'character-unavailable'), topicOptions);
         const selected = await characters.get(chatId);
@@ -74,32 +85,29 @@ export function createCharacterHandler({
             return { type: 'article', id, title, input_message_content: { message_text: text } };
         }
         if (!validChat || !characters) {
-            await api.answerInlineQuery(
-                query.id,
-                [
-                    article(
-                        'help',
-                        t(locale, 'character-inline-help-title'),
-                        t(locale, 'character-inline-help-text'),
-                    ),
-                ],
-                { cache_time: 0, is_personal: true },
+            await answerBestEffort(() =>
+                api.answerInlineQuery(
+                    query.id,
+                    [
+                        article(
+                            'help',
+                            t(locale, 'character-inline-help-title'),
+                            t(locale, 'character-inline-help-text'),
+                        ),
+                    ],
+                    { cache_time: 0, is_personal: true },
+                ),
             );
             return;
         }
 
-        let page = 1;
+        const offset = Number(query.offset);
+        const page = Number.isSafeInteger(offset) && offset > 0 ? offset : 1;
         let excludeNsfw = true;
         const terms: string[] = [];
         for (let i = 0; i < words.length; i++) {
             if (words[i]?.toLowerCase() === '/nsfw') excludeNsfw = false;
-            else if (words[i] === '/p') {
-                const value = Number(words[i + 1]);
-                if (Number.isSafeInteger(value) && value > 0) {
-                    page = value;
-                    i++;
-                }
-            } else if (words[i]) terms.push(words[i]!);
+            else if (words[i]) terms.push(words[i]!);
         }
 
         const search = terms.join(' ');
@@ -123,7 +131,9 @@ export function createCharacterHandler({
                 t(locale, 'character-search-error'),
             );
             error.reply_markup = keyboard(locale, chatId);
-            await api.answerInlineQuery(query.id, [error], { cache_time: 0, is_personal: true });
+            await answerBestEffort(() =>
+                api.answerInlineQuery(query.id, [error], { cache_time: 0, is_personal: true }),
+            );
             return;
         }
 
@@ -154,22 +164,13 @@ export function createCharacterHandler({
                     t(locale, 'character-inline-empty-text'),
                 ),
             );
-        if (results.length === pageSize) {
-            let next = `/p ${page + 1} `;
-            if (!excludeNsfw) next += '/nsfw ';
-            next += search;
-            const more = article(
-                'next',
-                t(locale, 'character-inline-next-title'),
-                t(locale, 'character-inline-next-text'),
-            );
-            more.reply_markup = new InlineKeyboard().switchInlineCurrent(
-                t(locale, 'character-inline-next-title'),
-                searchButton(chatId, next),
-            );
-            cards.push(more);
-        }
-        await api.answerInlineQuery(query.id, cards, { cache_time: 0, is_personal: true });
+        await answerBestEffort(() =>
+            api.answerInlineQuery(query.id, cards, {
+                cache_time: 0,
+                is_personal: true,
+                next_offset: results.length === pageSize ? String(page + 1) : '',
+            }),
+        );
     }
 
     async function callback(query: CallbackQuery) {
@@ -197,8 +198,14 @@ export function createCharacterHandler({
                 else if (!authorized) answer = t(locale, 'character-admin-only');
                 else {
                     const previous = await characters.get(chatId);
-                    const topicId = query.message?.message_thread_id ?? 0;
-                    const topicOptions = topicId ? { message_thread_id: topicId } : undefined;
+                    const message = query.message;
+                    const topicId = message?.message_thread_id ?? 0;
+                    const topicOptions = telegramThreadOptions(
+                        topicId,
+                        message?.chat.type === 'supergroup' &&
+                            message.chat.is_forum === true &&
+                            message.is_topic_message === true,
+                    );
                     if (value === 'default') {
                         await characters.clear(chatId);
                         const actions = keyboard(locale, chatId);
@@ -245,7 +252,7 @@ export function createCharacterHandler({
             answer = t(locale, 'character-change-failed');
         }
 
-        await api.answerCallbackQuery(query.id, { text: answer });
+        await answerBestEffort(() => api.answerCallbackQuery(query.id, { text: answer }));
     }
 
     return { current, inline, callback };

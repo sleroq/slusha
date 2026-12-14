@@ -85,8 +85,8 @@ test.skipIf(!databaseUrl)('inline search and callbacks use target chat authoriza
         await handler.inline({
             id: 'q',
             from,
-            query: '@42 /p 2 /nsfw elf',
-            offset: '',
+            query: '@42 /nsfw elf',
+            offset: '2',
         } satisfies InlineQuery);
         expect(searches[0]?.searchParams.get('page')).toBe('2');
         expect(searches[0]?.searchParams.get('search')).toBe('elf');
@@ -97,10 +97,8 @@ test.skipIf(!databaseUrl)('inline search and callbacks use target chat authoriza
         );
         expect(response.results[1].input_message_content.parse_mode).toBeUndefined();
         expect(response.results[1].thumbnail_url).toBe('https://example.org/a.png');
-        expect(
-            response.results.at(-1).reply_markup.inline_keyboard[0][0]
-                .switch_inline_query_current_chat,
-        ).toContain('/p 3 /nsfw elf');
+        expect(response.next_offset).toBe('3');
+        expect(response.results).toHaveLength(21);
 
         function callback(id: string, userId: number, data: string): CallbackQuery {
             return {

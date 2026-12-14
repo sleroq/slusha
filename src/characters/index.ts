@@ -87,15 +87,20 @@ export function characterInstructions(character: Character) {
 export function createCharacters({
     db,
     generateNames,
-    fetch: request = globalThis.fetch,
+    fetch: request = (url: URL) => globalThis.fetch(url, { signal: AbortSignal.timeout(15_000) }),
 }: {
     db: Db;
     generateNames: (character: Character, chatId: number, userId: number) => Promise<unknown>;
     fetch?: (url: URL) => Promise<Response>;
 }) {
+    const cache = new Map<number, Character | undefined>();
+
     async function json(url: URL) {
         const response = await request(url);
-        if (!response.ok) throw new Error(`Chub request failed: ${response.status}`);
+        if (!response.ok) {
+            await response.body?.cancel();
+            throw new Error(`Chub request failed: ${response.status}`);
+        }
         return response.json();
     }
 
@@ -119,7 +124,7 @@ export function createCharacters({
                 namespace: 'characters',
                 search: query,
                 include_forks: 'true',
-                nsfw: 'false',
+                nsfw: String(!excludeNsfw),
                 nsfw_only: 'false',
                 require_custom_prompt: 'false',
                 require_example_dialogues: 'false',
@@ -183,18 +188,23 @@ export function createCharacters({
                     target: [settings.scope, settings.scopeId, settings.key],
                     set: { value: character },
                 });
+            cache.set(chatId, character);
             return character;
         },
         async clear(chatId: number) {
             await db.delete(settings).where(scope(chatId));
+            cache.set(chatId, undefined);
         },
         async get(chatId: number) {
+            if (cache.has(chatId)) return cache.get(chatId);
             const rows = await db
                 .select({ value: settings.value })
                 .from(settings)
                 .where(scope(chatId));
-            if (!rows[0]) return undefined;
-            return characterSchema.parse(rows[0].value);
+            const value = rows[0] ? characterSchema.parse(rows[0].value) : undefined;
+            if (cache.size >= 2000) cache.clear();
+            cache.set(chatId, value);
+            return value;
         },
     };
 }

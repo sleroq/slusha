@@ -106,7 +106,12 @@ test.skipIf(!databaseUrl)(
             await sql.unsafe(
                 `UPDATE ${schema}.settings SET value = '{"id": 13}'::jsonb WHERE scope_id = '-2'`,
             );
-            expect(characters.get(-2)).rejects.toThrow();
+            const reopened = createCharacters({
+                db,
+                generateNames: async () => ['Мира'],
+                fetch: request,
+            });
+            expect(reopened.get(-2)).rejects.toThrow();
         } finally {
             await close();
             await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
@@ -225,7 +230,8 @@ test.skipIf(!databaseUrl)(
             await sql.unsafe(
                 `UPDATE ${schema}.settings SET value = value - 'names' WHERE key = 'character'`,
             );
-            expect((await characters.get(-1))?.names).toBeUndefined();
+            const reopened = createCharacters({ db, generateNames: async () => ['Alice'] });
+            expect((await reopened.get(-1))?.names).toBeUndefined();
         } finally {
             await close();
             await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
