@@ -9,7 +9,7 @@ import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events, optOuts, usage } from '../db/schema';
 import { createBudgets } from './budget';
-import { pendingRuns, recoverRuns, resumeRequest, startRecovery } from './recovery';
+import { pendingRuns, resumeVisibleRequest, startRecovery } from './recovery';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const cases = [
@@ -17,19 +17,27 @@ const cases = [
     { name: 'recent group', type: 'supergroup', age: 0, resume: true },
     { name: 'old private', type: 'private', age: 3_600_000, resume: true },
     {
-        name: 'private with opted-out history',
+        name: 'private with unredacted hidden context',
         type: 'private',
         age: 0,
         resume: false,
-        hidden: true,
+        hidden: 'visible',
         optedOut: true,
     },
     {
-        name: 'private with unreleased history after opt-in',
+        name: 'private with redacted hidden context',
         type: 'private',
         age: 0,
-        resume: false,
-        hidden: true,
+        resume: true,
+        hidden: 'redacted',
+        optedOut: true,
+    },
+    {
+        name: 'private with hidden history never loaded into the session',
+        type: 'private',
+        age: 0,
+        resume: true,
+        hidden: 'absent',
         optedOut: false,
     },
 ];
@@ -81,19 +89,24 @@ for (const scenario of cases) {
                     payload: {},
                     occurredAt: new Date(),
                 });
+                let hiddenId = '';
                 if ('hidden' in scenario && scenario.hidden) {
                     if (scenario.optedOut) await db.insert(optOuts).values({ chatId, userId: 44 });
-                    await db.insert(events).values({
-                        updateId: 504,
-                        chatId,
-                        topicId: key.topicId,
-                        messageId: 504,
-                        userId: 44,
-                        kind: 'message',
-                        payload: {},
-                        occurredAt: new Date(),
-                        optedOut: true,
-                    });
+                    const [hidden] = await db
+                        .insert(events)
+                        .values({
+                            updateId: 504,
+                            chatId,
+                            topicId: key.topicId,
+                            messageId: 504,
+                            userId: 44,
+                            kind: 'message',
+                            payload: {},
+                            occurredAt: new Date(),
+                            optedOut: true,
+                        })
+                        .returning();
+                    hiddenId = String(hidden.id);
                 }
 
                 const child = Bun.spawn(
@@ -105,6 +118,8 @@ for (const scenario of cases) {
                         '7',
                         String(original.id),
                         '501',
+                        hiddenId,
+                        scenario.hidden ?? '',
                     ],
                     { stdout: 'pipe', stderr: 'pipe' },
                 );
@@ -137,12 +152,11 @@ for (const scenario of cases) {
                 const budgets = createBudgets(db, {});
                 const pending = await pendingRuns(db, 15 * 60_000);
                 expect(pending).toHaveLength(1);
-                if (scenario.resume) expect(resumeRequest(pending, key)).toBe('501');
-                else expect(resumeRequest(pending, key)).toBeUndefined();
                 sessions = await createAgentSessions({
                     storage: await PostgresStorage.open(sql),
                     models,
-                    recoverOnStartup: (scope) => resumeRequest(pending, scope),
+                    recoverOnStartup: (scope, hasVisibleEvent) =>
+                        resumeVisibleRequest(db, pending, scope, hasVisibleEvent),
                     actions: {
                         async reply(_scope, input) {
                             replies.push(input.text);
@@ -153,7 +167,7 @@ for (const scenario of cases) {
                         },
                     },
                 });
-                await recoverRuns(sessions, budgets, pending);
+                await startRecovery(sessions, budgets, pending).done;
                 if (scenario.resume) expect(replies).toEqual(['recovered']);
                 else {
                     expect(replies).toEqual([]);
@@ -164,7 +178,7 @@ for (const scenario of cases) {
                 const aliceTotal = alice.inputTokens + alice.outputTokens + alice.cacheReadTokens;
                 expect(aliceTotal).toBeGreaterThan(0);
                 expect((await db.select().from(conversations))[0]?.pendingRunEventId).toBeNull();
-                await recoverRuns(sessions, budgets, pending);
+                await startRecovery(sessions, budgets, pending).done;
                 const [sameAlice] = await db
                     .select()
                     .from(usage)

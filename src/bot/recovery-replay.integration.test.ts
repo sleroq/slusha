@@ -14,7 +14,7 @@ import { createIngestion } from '../telegram/ingestion';
 import { createTelegramTyping } from '../telegram/typing';
 import { createBudgets } from './budget';
 import { createAgentActions, createConversationHandler } from './conversation';
-import { pendingRuns, recoverRuns, resumeRequest } from './recovery';
+import { pendingRuns, startRecovery, resumeVisibleRequest } from './recovery';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -178,41 +178,36 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 fauxAssistantMessage('done'),
             ]);
             const pending = await pendingRuns(db, 15 * 60_000);
-            expect(resumeRequest(pending, key)).toBeUndefined();
             const budgets = createBudgets(db, {});
             sessions = await createAgentSessions({
                 storage: await PostgresStorage.open(sql),
                 models,
                 actions,
-                recoverOnStartup: (scope) => resumeRequest(pending, scope),
+                recoverOnStartup: (scope, hasVisibleEvent) =>
+                    resumeVisibleRequest(db, pending, scope, hasVisibleEvent),
             });
-            await recoverRuns(sessions, budgets, pending);
+            await startRecovery(sessions, budgets, pending).done;
             expect(faux.state.callCount).toBe(0);
             expect(sent).toEqual([]);
 
             if (secondCrash !== 'none') {
-                await sessions.redact(key, [hidden.id], 'reconcile:501');
+                if (secondCrash === 'approved')
+                    await sessions.redact(key, [hidden.id], 'reconcile:501');
                 await sessions.close();
                 sessions = undefined;
                 await db.update(conversations).set({ pendingRunEventId: original.id });
                 await interrupt();
-                if (secondCrash === 'approved') {
-                    await db.delete(optOuts).where(eq(optOuts.userId, 44));
-                    await db.update(events).set({ released: true }).where(eq(events.id, hidden.id));
-                }
                 const retryPending = await pendingRuns(db, 15 * 60_000);
-                expect(resumeRequest(retryPending, key)).toBe(
-                    secondCrash === 'approved' ? '501' : undefined,
-                );
                 sessions = await createAgentSessions({
                     storage: await PostgresStorage.open(sql),
                     models,
                     actions,
-                    recoverOnStartup: (scope) => resumeRequest(retryPending, scope),
+                    recoverOnStartup: (scope, hasVisibleEvent) =>
+                        resumeVisibleRequest(db, retryPending, scope, hasVisibleEvent),
                 });
-                await recoverRuns(sessions, budgets, retryPending);
+                await startRecovery(sessions, budgets, retryPending).done;
                 if (secondCrash === 'approved') {
-                    expect(faux.state.callCount).toBe(2);
+                    expect(faux.state.callCount).toBe(1);
                     expect(sent).toEqual(['sanitized reply']);
                     expect((await sessions.recover(key, '501'))?.settlement.status).toBe('done');
                 } else {
@@ -235,6 +230,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 botToken: 'test',
                 settings,
                 budgets,
+                chatReplyDelayMs: 0,
                 imageModels: new Set(['test']),
                 adminIds: [42],
                 async resetFiles() {},
@@ -258,7 +254,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 await Bun.sleep(10);
             }
             expect(sent).toEqual(['sanitized reply']);
-            expect(faux.state.callCount).toBe(2);
+            expect(faux.state.callCount).toBe(1);
             await ingestion.stop();
             ingestion = undefined;
             await sessions.close();
@@ -280,7 +276,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
             });
             expect(replay.settlement.status).toBe('done');
             expect((await sessions.recover(key, '501'))?.settlement.status).toBe('done');
-            expect(faux.state.callCount).toBe(2);
+            expect(faux.state.callCount).toBe(1);
         } finally {
             await ingestion?.stop();
             await sessions?.close();

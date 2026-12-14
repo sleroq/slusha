@@ -8,7 +8,7 @@ import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events } from '../db/schema';
 import { createBudgets } from './budget';
-import { pendingRuns, recoverRuns, resumeRequest } from './recovery';
+import { pendingRuns, startRecovery, resumeRequest } from './recovery';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -113,7 +113,7 @@ test.skipIf(!databaseUrl)(
                     },
                 },
             });
-            await recoverRuns(sessions, createBudgets(db, {}), pending);
+            await startRecovery(sessions, createBudgets(db, {}), pending).done;
             expect(faux.state.callCount).toBe(0);
             expect(replies).toEqual([]);
             expect((await db.select().from(conversations))[0]?.pendingRunEventId).toBeNull();
