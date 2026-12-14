@@ -21,8 +21,6 @@ export function Welcome() {
 - Add the package as a workspace dependency. Solid and `@solidjs/web` are peer
   dependencies and must match the application's Solid 2 RC cohort.
 - Compile the exported TSX with `@solidjs/vite-plugin`.
-- Process the stylesheet with Tailwind 4 and `@tailwindcss/forms`, using
-  `@tailwindcss/vite`. There is no runtime styling dependency.
 - Import the stylesheet once. It supplies theme tokens, safe-area variables,
   focus/pressed states, reduced-motion rules, and control styles.
 

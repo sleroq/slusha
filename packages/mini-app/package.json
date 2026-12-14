@@ -26,8 +26,6 @@
         "solid-js": "2.0.0-rc.8"
     },
     "peerDependencies": {
-        "@tailwindcss/forms": "^0.5.11",
-        "tailwindcss": "^4.3.3",
         "solid-js": "2.0.0-rc.8",
         "@solidjs/web": "2.0.0-rc.8"
     }
