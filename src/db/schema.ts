@@ -5,12 +5,15 @@ import {
     boolean,
     customType,
     date,
+    doublePrecision,
     index,
+    integer,
     jsonb,
     pgTable,
     primaryKey,
     text,
     timestamp,
+    unique,
 } from 'drizzle-orm/pg-core';
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
@@ -32,14 +35,20 @@ export const chats = pgTable('chats', {
     type: text('type').notNull(),
     info: jsonb('info').notNull(),
     sendBlocked: boolean('send_blocked').default(false).notNull(),
+    telegramContext: text('telegram_context'),
+    telegramContextCheckedAt: timestamp('telegram_context_checked_at', { withTimezone: true }),
 });
 
-export const updates = pgTable('updates', {
-    id: bigint('id', { mode: 'number' }).primaryKey(),
-    payload: jsonb('payload').notNull(),
-    receivedAt: timestamp('received_at', { withTimezone: true }).defaultNow(),
-    status: text('status').default('pending'),
-});
+export const updates = pgTable(
+    'updates',
+    {
+        id: bigint('id', { mode: 'number' }).primaryKey(),
+        payload: jsonb('payload').notNull(),
+        receivedAt: timestamp('received_at', { withTimezone: true }).defaultNow(),
+        status: text('status').default('pending'),
+    },
+    (table) => [index('updates_status_received_idx').on(table.status, table.receivedAt)],
+);
 
 export const events = pgTable(
     'events',
@@ -57,13 +66,44 @@ export const events = pgTable(
         optedOut: boolean('opted_out').default(false).notNull(),
         released: boolean('released').default(false).notNull(),
         searchText: text('search_text').generatedAlwaysAs(
-            sql`btrim(coalesce(payload->>'text', '') || ' ' || coalesce(payload->>'caption', '') || ' ' || coalesce(payload->>'before', '') || ' ' || coalesce(payload->'message'->>'text', '') || ' ' || coalesce(payload->'message'->>'caption', '') || ' ' || coalesce(payload->'from'->>'first_name', '') || ' ' || coalesce(payload->'from'->>'username', '') || ' ' || coalesce(payload->'sender_chat'->>'title', '') || ' ' || coalesce(payload->'message'->'from'->>'first_name', '') || ' ' || coalesce(payload->'message'->'from'->>'username', '') || ' ' || coalesce(payload->'user'->>'first_name', '') || ' ' || coalesce(payload->'user'->>'username', ''))`,
+            sql`btrim(coalesce(payload->>'text', '') || ' ' || coalesce(payload->>'caption', '') || ' ' || coalesce(payload->>'telegramSummary', '') || ' ' || coalesce(payload->'message'->>'telegramSummary', '') || ' ' || coalesce(payload->>'before', '') || ' ' || coalesce(payload->'message'->>'text', '') || ' ' || coalesce(payload->'message'->>'caption', '') || ' ' || coalesce(payload->'from'->>'first_name', '') || ' ' || coalesce(payload->'from'->>'username', '') || ' ' || coalesce(payload->'sender_chat'->>'title', '') || ' ' || coalesce(payload->'message'->'from'->>'first_name', '') || ' ' || coalesce(payload->'message'->'from'->>'username', '') || ' ' || coalesce(payload->'user'->>'first_name', '') || ' ' || coalesce(payload->'user'->>'username', ''))`,
         ),
     },
     (table) => [
+        index('events_chat_message_idx').on(table.chatId, table.messageId),
+        index('events_hidden_idx')
+            .on(table.chatId, table.topicId, table.id)
+            .where(sql`${table.optedOut} AND NOT ${table.released}`),
         index('events_chat_topic_id_idx').on(table.chatId, table.topicId, table.id),
         index('events_chat_topic_message_idx').on(table.chatId, table.topicId, table.messageId),
+        index('events_chat_topic_reply_idx')
+            .on(
+                table.chatId,
+                table.topicId,
+                sql`(${table.payload}->'reply_to_message'->>'message_id')`,
+                table.id,
+            )
+            .where(
+                sql`${table.kind} in ('message', 'bot_message') and (${table.payload}->'reply_to_message'->>'message_id') is not null`,
+            ),
         index('events_chat_topic_occurred_idx').on(table.chatId, table.topicId, table.occurredAt),
+        index('events_chat_occurred_idx').on(table.chatId, table.occurredAt),
+    ],
+);
+
+export const pendingChatReplies = pgTable(
+    'pending_chat_replies',
+    {
+        chatId: bigint('chat_id', { mode: 'number' }).notNull(),
+        topicId: bigint('topic_id', { mode: 'number' }).notNull(),
+        triggerEventId: bigint('trigger_event_id', { mode: 'number' }).notNull(),
+        eventId: bigint('event_id', { mode: 'number' }).notNull(),
+        reason: text('reason').notNull(),
+        dueAt: timestamp('due_at', { withTimezone: true }).notNull(),
+    },
+    (table) => [
+        primaryKey({ columns: [table.chatId, table.topicId] }),
+        index('pending_chat_replies_due_at_idx').on(table.dueAt),
     ],
 );
 
@@ -91,6 +131,7 @@ export const conversations = pgTable(
         accountedInput: bigint('accounted_input', { mode: 'number' }).default(0).notNull(),
         accountedOutput: bigint('accounted_output', { mode: 'number' }).default(0).notNull(),
         accountedCacheRead: bigint('accounted_cache_read', { mode: 'number' }).default(0).notNull(),
+        accountedCostUsd: doublePrecision('accounted_cost_usd').default(0),
     },
     (table) => [primaryKey({ columns: [table.chatId, table.topicId] })],
 );
@@ -128,14 +169,14 @@ export const usage = pgTable(
     (table) => [primaryKey({ columns: [table.accountType, table.accountId, table.weekStart] })],
 );
 
-export const summaries = pgTable(
-    'summaries',
+export const chatCosts = pgTable(
+    'chat_costs',
     {
         chatId: bigint('chat_id', { mode: 'number' }).notNull(),
-        kind: text('kind').notNull(),
-        content: text('content').notNull(),
+        weekStart: date('week_start').notNull(),
+        costUsd: doublePrecision('cost_usd').notNull(),
     },
-    (table) => [primaryKey({ columns: [table.chatId, table.kind] })],
+    (table) => [primaryKey({ columns: [table.chatId, table.weekStart] })],
 );
 
 export const chatMembers = pgTable(
@@ -145,7 +186,10 @@ export const chatMembers = pgTable(
         userId: bigint('user_id', { mode: 'number' }).notNull(),
         lastSeen: timestamp('last_seen', { withTimezone: true }).defaultNow(),
     },
-    (table) => [primaryKey({ columns: [table.chatId, table.userId] })],
+    (table) => [
+        primaryKey({ columns: [table.chatId, table.userId] }),
+        index('chat_members_user_idx').on(table.userId),
+    ],
 );
 
 export const workspaces = pgTable('workspaces', {
@@ -153,3 +197,84 @@ export const workspaces = pgTable('workspaces', {
     snapshot: bytea('snapshot').notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const stickers = pgTable(
+    'stickers',
+    {
+        fileUniqueId: text('file_unique_id').primaryKey(),
+        fileId: text('file_id').notNull(),
+        thumbnailFileId: text('thumbnail_file_id'),
+        ref: text('ref').unique(),
+        emoji: text('emoji'),
+        setName: text('set_name'),
+        kind: text('kind').notNull(),
+        description: text('description'),
+        descriptionAttempts: integer('description_attempts').default(0).notNull(),
+        builtin: boolean('builtin').default(false).notNull(),
+        createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+        updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    },
+    (table) => [index('stickers_builtin_idx').on(table.builtin)],
+);
+
+export const chatStickers = pgTable(
+    'chat_stickers',
+    {
+        chatId: bigint('chat_id', { mode: 'number' }).notNull(),
+        fileUniqueId: text('file_unique_id')
+            .notNull()
+            .references(() => stickers.fileUniqueId, { onDelete: 'cascade' }),
+        useCount: integer('use_count').default(0).notNull(),
+        likeCount: integer('like_count').default(0).notNull(),
+        botSentCount: integer('bot_sent_count').default(0).notNull(),
+        botLikeCount: integer('bot_like_count').default(0).notNull(),
+        botUnlikedStreak: integer('bot_unliked_streak').default(0).notNull(),
+        firstUsedAt: timestamp('first_used_at', { withTimezone: true }).defaultNow().notNull(),
+        lastUsedAt: timestamp('last_used_at', { withTimezone: true }).defaultNow().notNull(),
+        lastLikedAt: timestamp('last_liked_at', { withTimezone: true }),
+        lastBotSentAt: timestamp('last_bot_sent_at', { withTimezone: true }),
+    },
+    (table) => [
+        primaryKey({ columns: [table.chatId, table.fileUniqueId] }),
+        index('chat_stickers_chat_idx').on(table.chatId),
+    ],
+);
+
+export const businessConnections = pgTable('business_connections', {
+    id: text('id').primaryKey(),
+    userId: bigint('user_id', { mode: 'number' }).notNull(),
+    userChatId: bigint('user_chat_id', { mode: 'number' }).notNull(),
+    isEnabled: boolean('is_enabled').notNull(),
+    canReply: boolean('can_reply').default(false).notNull(),
+    canReadMessages: boolean('can_read_messages').default(false).notNull(),
+    rights: jsonb('rights'),
+    connectedAt: timestamp('connected_at', { withTimezone: true }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const businessChats = pgTable(
+    'business_chats',
+    {
+        chatId: bigint('chat_id', { mode: 'number' })
+            .primaryKey()
+            .default(sql`nextval('business_chat_id_seq')`),
+        businessConnectionId: text('business_connection_id')
+            .notNull()
+            .references(() => businessConnections.id, { onDelete: 'restrict' }),
+        ownerUserId: bigint('owner_user_id', { mode: 'number' }).notNull(),
+        peerChatId: bigint('peer_chat_id', { mode: 'number' }).notNull(),
+        pendingReplyEventId: bigint('pending_reply_event_id', { mode: 'number' }).references(
+            () => events.id,
+            { onDelete: 'set null' },
+        ),
+        pendingReplyAt: timestamp('pending_reply_at', { withTimezone: true }),
+        secretaryActiveUntil: timestamp('secretary_active_until', { withTimezone: true }),
+        createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    },
+    (table) => [
+        unique('business_chats_owner_peer_unique').on(table.ownerUserId, table.peerChatId),
+        index('business_chats_pending_reply_idx')
+            .on(table.pendingReplyAt)
+            .where(sql`${table.pendingReplyEventId} is not null`),
+    ],
+);
