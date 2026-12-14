@@ -78,7 +78,6 @@ export function DialogSheet(
 
     function handleCancel(event: Event) {
         event.preventDefault();
-        closeRequested = true;
         props.onClose();
     }
 

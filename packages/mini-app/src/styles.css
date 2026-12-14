@@ -351,3 +351,6 @@ select:focus-visible {
         transition-duration: 0.01ms !important;
     }
 }
+
+.selection-search { width: 100%; margin-bottom: 0.75rem; }
+.selection-options button[aria-pressed='true'] { font-weight: 700; }
