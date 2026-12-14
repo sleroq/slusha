@@ -2,14 +2,18 @@ import { and, asc, desc, eq, gt, gte, ilike, lt, lte, or, sql, type SQL } from '
 import type { AgentKey, HistoryQuery } from '../agent';
 import type { Db } from '../db/client';
 import { events } from '../db/schema';
+import { lookupStickerLabels } from '../stickers';
+import { isBusinessChatId } from './business';
 import {
-    formatEvent,
+    eventStickerIds,
     formatHistoryEvent,
     messageRef,
     parseMessageRef,
     visibleEvents,
+    visibleReplySources,
     type Event,
 } from './events';
+import { resolveReplyBranch } from './reply-branch';
 
 const defaultLimit = 30;
 const defaultAroundLimit = 20;
@@ -69,11 +73,6 @@ function buildAuthorFilter(author: string): SQL | undefined {
     );
 }
 
-function matchesQuery(row: Event, normalizedQuery: string): boolean {
-    if (formatEvent(row).toLowerCase().includes(normalizedQuery)) return true;
-    return (row.searchText ?? '').toLowerCase().includes(normalizedQuery);
-}
-
 function firstMessageRef(rows: readonly Event[]): string | undefined {
     for (const row of rows) {
         if (row.messageId !== null) return messageRef(row.messageId);
@@ -91,7 +90,13 @@ function lastMessageRef(rows: readonly Event[]): string | undefined {
 
 async function formatResult(db: Db, rows: readonly Event[], hints: readonly string[]) {
     if (rows.length === 0) return '';
-    const lines = await Promise.all(rows.map((row) => formatHistoryEvent(db, row)));
+    const [stickerLabels, replySources] = await Promise.all([
+        lookupStickerLabels(db, eventStickerIds(rows)),
+        visibleReplySources(db, rows),
+    ]);
+    const lines = await Promise.all(
+        rows.map((row) => formatHistoryEvent(db, row, stickerLabels, replySources)),
+    );
     return [...lines, ...hints].join('\n');
 }
 
@@ -100,20 +105,67 @@ const nonCommandEvent = sql`not (
     and coalesce(${events.payload}->>'text', ${events.payload}->>'caption', '') ~* '^/[a-z_]+(@[a-z0-9_]+)?([[:space:]]|$)'
 )`;
 
+export function historyScope(key: AgentKey) {
+    return and(
+        eq(events.chatId, key.chatId),
+        eq(events.topicId, key.topicId),
+        visibleEvents,
+        isBusinessChatId(key.chatId) ? undefined : nonCommandEvent,
+    );
+}
+
 export async function searchHistory(db: Db, key: AgentKey, input: HistoryQuery): Promise<string> {
     if (input.aroundRef && (input.beforeRef || input.afterRef)) {
         throw new Error('aroundRef cannot be combined with beforeRef or afterRef');
     }
 
-    const filters: (SQL | undefined)[] = [
-        eq(events.chatId, key.chatId),
-        eq(events.topicId, key.topicId),
-        visibleEvents,
-        nonCommandEvent,
-    ];
+    const filters: (SQL | undefined)[] = [historyScope(key)];
+
+    if (input.branchRef !== undefined) {
+        if (
+            [
+                input.aroundRef,
+                input.beforeRef,
+                input.afterRef,
+                input.query,
+                input.author,
+                input.since,
+                input.until,
+            ].some((value) => value !== undefined)
+        ) {
+            throw new Error('branchRef can only be combined with limit');
+        }
+        const limit = clampLimit(input.limit, defaultLimit);
+        const { rows, inferredParents } = await resolveReplyBranch(
+            db,
+            and(...filters),
+            parseMessageRef(input.branchRef),
+            limit,
+        );
+        const labels = await lookupStickerLabels(db, eventStickerIds(rows));
+        // Branch rows already show their explicit connections. Don't quote a
+        // reply snapshot here: its original may be outside the visible scope.
+        const lines = await Promise.all(
+            rows.map(async (row) => {
+                const line = await formatHistoryEvent(db, row, labels, new Map());
+                const parent = inferredParents.get(row.messageId);
+                return parent === undefined
+                    ? line
+                    : `${line} [inferred follow-up to ${messageRef(parent)}]`;
+            }),
+        );
+        if (rows.length === limit)
+            lines.push(
+                '[Branch limited to this many messages; raise limit or choose a more specific branchRef.]',
+            );
+        return lines.join('\n');
+    }
 
     const queryText = input.query?.trim() ?? '';
-    if (queryText) filters.push(ilike(events.searchText, `%${escapeLike(queryText)}%`));
+    if (queryText) {
+        const pattern = `%${escapeLike(queryText)}%`;
+        filters.push(ilike(events.searchText, pattern));
+    }
 
     const author = input.author?.trim().replace(/^@+/, '') ?? '';
     if (author) filters.push(buildAuthorFilter(author));
@@ -145,13 +197,10 @@ export async function searchHistory(db: Db, key: AgentKey, input: HistoryQuery):
 
         const hasOlder = beforeFetched.length > beforeTarget;
         const hasNewer = afterFetched.length > afterTarget;
-        const combined = [
+        const matched = [
             ...beforeFetched.slice(0, beforeTarget).reverse(),
             ...afterFetched.slice(0, afterTarget),
         ];
-        const matched = queryText
-            ? combined.filter((row) => matchesQuery(row, queryText.toLowerCase()))
-            : combined;
 
         const hints: string[] = [];
         const oldest = firstMessageRef(matched);
@@ -165,12 +214,38 @@ export async function searchHistory(db: Db, key: AgentKey, input: HistoryQuery):
 
     const limit = clampLimit(input.limit, defaultLimit);
     if (input.beforeRef) {
-        const beforeId = await resolveAnchorEventId(db, key, input.beforeRef, 'first');
-        filters.push(lt(events.id, beforeId));
+        const messageId = parseMessageRef(input.beforeRef);
+        const [exact] = await db
+            .select({ id: events.id })
+            .from(events)
+            .where(
+                and(
+                    eq(events.chatId, key.chatId),
+                    eq(events.topicId, key.topicId),
+                    eq(events.messageId, messageId),
+                    visibleEvents,
+                ),
+            )
+            .orderBy(asc(events.id))
+            .limit(1);
+        filters.push(exact ? lt(events.id, exact.id) : lt(events.messageId, messageId));
     }
     if (input.afterRef) {
-        const afterId = await resolveAnchorEventId(db, key, input.afterRef, 'last');
-        filters.push(gt(events.id, afterId));
+        const messageId = parseMessageRef(input.afterRef);
+        const [exact] = await db
+            .select({ id: events.id })
+            .from(events)
+            .where(
+                and(
+                    eq(events.chatId, key.chatId),
+                    eq(events.topicId, key.topicId),
+                    eq(events.messageId, messageId),
+                    visibleEvents,
+                ),
+            )
+            .orderBy(desc(events.id))
+            .limit(1);
+        filters.push(exact ? gt(events.id, exact.id) : gt(events.messageId, messageId));
     }
 
     const forward = Boolean(input.afterRef && !input.beforeRef);
@@ -182,11 +257,8 @@ export async function searchHistory(db: Db, key: AgentKey, input: HistoryQuery):
         .limit(limit + 1);
 
     const hasMore = fetched.length > limit;
-    const page = fetched.slice(0, limit);
-    if (!forward) page.reverse();
-    const matched = queryText
-        ? page.filter((row) => matchesQuery(row, queryText.toLowerCase()))
-        : page;
+    const matched = fetched.slice(0, limit);
+    if (!forward) matched.reverse();
 
     const hints: string[] = [];
     if (hasMore) {
