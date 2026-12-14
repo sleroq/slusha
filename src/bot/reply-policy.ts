@@ -1,5 +1,7 @@
 import type { Message } from 'grammy/types';
 
+export const replyInactivityMs = 10 * 60 * 1000;
+
 const ignore = [
     /^ор+/i,
     /^ору+/i,
@@ -33,22 +35,41 @@ type ReplySettings = {
     randomReplyProbability: number;
     tendToReplyProbability: number;
     tendToIgnoreProbability: number;
+    canDmCreator: boolean;
 };
 
-export type ReplyReason = 'private' | 'direct' | 'mention' | 'trigger' | 'random';
+export type ReplyReason = 'private' | 'direct' | 'mention' | 'trigger' | 'keyword' | 'random';
+
+const creatorRelay =
+    /^(?:please\s+)?(?:tell|dm|message|notify|report to)\s+(?:your|you['’]re)\s+creator\b/iu;
 
 export function wantsDirectMessage(chatType: string, text: string) {
+    // The creator is not the requester. Leave any separate request for a private answer intact.
+    const request = text.trim().replace(creatorRelay, '');
     return (
         (chatType === 'group' || chatType === 'supergroup') &&
-        (/\b(?:dm|direct[- ]message|private[- ]message|pm) me\b/i.test(text) ||
+        (/\b(?:dm|direct[- ]message|private[- ]message|pm) me\b/i.test(request) ||
             /\b(?:in|via|to|over) (?:(?:a|the|my) )?(?:dms?|pms?|direct messages?|private (?:chat|messages?))\b/i.test(
-                text,
+                request,
             ) ||
             /\b(?:reply|send|tell|explain|remind|answer|message)\b[^.!?\n]*\b(?:privately\b|in private\s*(?=$|[.!?,]))/i.test(
-                text,
+                request,
             ) ||
-            /(?:^|\s)в (?:лс|личку|личные сообщения)(?![\p{L}\p{N}_])/iu.test(text))
+            /(?:^|\s)в (?:лс|личку|личные сообщения)(?![\p{L}\p{N}_])/iu.test(request))
     );
+}
+
+const nameRegexCache = new Map<string, RegExp>();
+
+function nameRegex(name: string): RegExp {
+    const key = name.toLowerCase();
+    const cached = nameRegexCache.get(key);
+    if (cached) return cached;
+    if (nameRegexCache.size >= 500) nameRegexCache.clear();
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escaped}(?:$|[^\\p{L}\\p{N}_])`, 'u');
+    nameRegexCache.set(key, regex);
+    return regex;
 }
 
 export function replyReason(
@@ -67,15 +88,11 @@ export function replyReason(
     const lower = text.toLowerCase();
     const mentioned =
         lower.includes(`@${bot.username.toLowerCase()}`) ||
-        settings.names.some((name) => {
-            const escaped = name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            return new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escaped}(?:$|[^\\p{L}\\p{N}_])`, 'u').test(
-                lower,
-            );
-        });
+        settings.names.some((name) => nameRegex(name).test(lower));
     const forwardedBot =
         message.forward_origin?.type === 'user' && message.forward_origin.sender_user.id === bot.id;
     if (mentioned && !forwardedBot) return 'mention';
+    if (settings.canDmCreator && creatorRelay.test(text.trim())) return 'trigger';
     if (
         wantsDirectMessage(message.chat.type, text) &&
         /^(?:please\s+)?(?:remind me\b|напомни(?:те)?\s+мне(?!\p{L}))/iu.test(text.trim())
@@ -86,16 +103,7 @@ export function replyReason(
         settings.tendToReply.some((phrase) => lower.includes(phrase.toLowerCase())) &&
         random() * 100 < settings.tendToReplyProbability
     )
-        return 'trigger';
+        return 'keyword';
     if (random() * 100 < settings.randomReplyProbability) return 'random';
     return undefined;
-}
-
-export function shouldReply(
-    message: Message,
-    bot: { id: number; username: string },
-    settings: ReplySettings,
-    random = Math.random,
-) {
-    return replyReason(message, bot, settings, random) !== undefined;
 }

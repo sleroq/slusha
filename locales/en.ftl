@@ -48,10 +48,6 @@ hatemode-off = Hatemode off.
 lobotomy-confirm = Send /lobotomy confirm to reset the session and delete the chat workspace.
 lobotomy-reset-failed = Could not delete the chat workspace; the session was not reset.
 session-reset = Session reset.
-image-model-unsupported = The selected model cannot process images. Choose an image-capable model in settings.
-image-history-unsupported = This conversation contains images the selected model cannot process. Choose an image-capable model or use /forget.
-image-session-unsupported = This session contains images the selected model cannot process. Choose an image-capable model or use /forget.
-image-unavailable = This image is no longer available or exceeds the 20 MB limit.
 reply-failed = Could not generate a reply. Please try again.
 reply-training-denied = OpenCode Go blocked this model because it trains on request data. Choose a model not marked as training in settings.
 trace-usage = Reply to one of my messages with /trace.
@@ -73,3 +69,26 @@ help = Commands:
     /shell <on|off> — toggle shell tool (Slusha admins only)
     /forget — start a fresh conversation context
     /lobotomy confirm — reset context and wipe workspace files
+business-connected = Slusha is now connected to your Telegram Business account and will reply on your behalf in the chats you selected.
+
+    What is stored and why:
+    • Messages, edits, and attachment metadata in those chats are stored in Slusha's database to keep conversation context, search chat history, and run reminders.
+    • Each chat has its own isolated session and sandbox workspace (files and notes such as ~/memory.md) and uses your private-chat settings (model, prompt, character, language).
+    • Messages are sent to the configured AI model provider to generate replies.
+    • Deleted messages are removed from active context and stored history.
+    • Trace reporting (Langfuse) is disabled for business chats — these conversations are not sent to Langfuse.
+
+    You can limit which chats Slusha can access or disconnect the bot anytime in Telegram Settings → Telegram Business → Chatbots.
+business-connected-no-reply = Slusha is connected to your Telegram Business account, but reply permission is currently off, so it will not answer messages until you allow replying.
+
+    What is stored and why:
+    • Messages, edits, and attachment metadata in selected chats are stored in Slusha's database to keep conversation context, search chat history, and run reminders.
+    • Each chat has its own isolated session and sandbox workspace (files and notes such as ~/memory.md) and uses your private-chat settings (model, prompt, character, language).
+    • Messages are sent to the configured AI model provider when replying.
+    • Deleted messages are removed from active context and stored history.
+    • Trace reporting (Langfuse) is disabled for business chats — these conversations are not sent to Langfuse.
+
+    You can change permissions, limit chats, or disconnect the bot anytime in Telegram Settings → Telegram Business → Chatbots.
+business-reply-enabled = Reply permission is now enabled. Slusha will answer on your behalf in the selected Telegram Business chats.
+business-reply-disabled = Reply permission is disabled. Slusha will no longer reply in your Telegram Business chats until you re-enable it.
+business-disconnected = Slusha has been disconnected from your Telegram Business account and will no longer reply on your behalf.

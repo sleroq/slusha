@@ -48,12 +48,13 @@ hatemode-off = Hatemode desativado.
 lobotomy-confirm = Envie /lobotomy confirm para reiniciar a sessão e apagar os arquivos do chat.
 lobotomy-reset-failed = Não foi possível apagar os arquivos do chat; a sessão não foi reiniciada.
 session-reset = Sessão reiniciada.
-image-model-unsupported = O modelo selecionado não suporta imagens. Escolha outro modelo nas configurações.
-image-history-unsupported = Esta conversa contém imagens que o modelo selecionado não suporta. Escolha outro modelo ou use /forget.
-image-session-unsupported = Esta sessão contém imagens que o modelo selecionado não suporta. Escolha outro modelo ou use /forget.
-image-unavailable = Esta imagem não está mais disponível ou excede o limite de 20 MB.
 reply-failed = Não foi possível gerar uma resposta. Tente novamente.
 reply-training-denied = O OpenCode Go bloqueou este modelo porque ele treina com dados das solicitações. Escolha nas configurações um modelo sem a indicação de treinamento.
+trace-usage = Responda a uma das minhas mensagens com /trace.
+trace-missing = Nenhum trace foi registrado para essa resposta.
+trace-unavailable = O link do Langfuse não está disponível no momento.
+trace-pending = Aguardando o trace aparecer no Langfuse…
+trace-timeout = O trace ainda não apareceu no Langfuse. Tente /trace novamente mais tarde.
 help = Comandos:
     /start — saudação e configurações (em chat privado)
     /help — mostrar esta ajuda
@@ -68,3 +69,26 @@ help = Comandos:
     /shell <on|off> — ativar ou desativar shell (apenas administradores do Slusha)
     /forget — iniciar novo contexto de conversa
     /lobotomy confirm — reiniciar contexto e apagar arquivos do chat
+business-connected = O Slusha foi conectado à sua conta do Telegram Business e responderá em seu nome nos chats selecionados.
+
+    O que é armazenado e por quê:
+    • Mensagens, edições e metadados de anexos nesses chats são armazenados no banco de dados do Slusha para manter o contexto da conversa, pesquisar o histórico e executar lembretes.
+    • Cada chat tem sua própria sessão e espaço de trabalho isolado (arquivos e notas como ~/memory.md) e usa as configurações do seu chat privado (modelo, prompt, personagem, idioma).
+    • As mensagens são enviadas ao provedor de IA configurado para gerar respostas.
+    • Mensagens apagadas são removidas do contexto ativo e do histórico armazenado.
+    • O envio de traces (Langfuse) está desativado para chats comerciais — essas conversas não são enviadas ao Langfuse.
+
+    Você pode restringir os chats ou desconectar o bot a qualquer momento em Configurações do Telegram → Telegram Business → Chatbots.
+business-connected-no-reply = O Slusha foi conectado à sua conta do Telegram Business, mas a permissão de resposta está desativada, portanto ele não responderá até que você a ative.
+
+    O que é armazenado e por quê:
+    • Mensagens, edições e metadados de anexos nos chats selecionados são armazenados no banco de dados do Slusha para manter o contexto da conversa, pesquisar o histórico e executar lembretes.
+    • Cada chat tem sua própria sessão e espaço de trabalho isolado (arquivos e notas como ~/memory.md) e usa as configurações do seu chat privado (modelo, prompt, personagem, idioma).
+    • As mensagens são enviadas ao provedor de IA configurado ao responder.
+    • Mensagens apagadas são removidas do contexto ativo e do histórico armazenado.
+    • O envio de traces (Langfuse) está desativado para chats comerciais — essas conversas não são enviadas ao Langfuse.
+
+    Você pode alterar permissões, limitar chats ou desconectar o bot a qualquer momento em Configurações do Telegram → Telegram Business → Chatbots.
+business-reply-enabled = A permissão de resposta foi ativada. O Slusha responderá em seu nome nos chats selecionados do Telegram Business.
+business-reply-disabled = A permissão de resposta foi desativada. O Slusha não responderá nos seus chats do Telegram Business até que você a reative.
+business-disconnected = O Slusha foi desconectado da sua conta do Telegram Business e não responderá mais em seu nome.

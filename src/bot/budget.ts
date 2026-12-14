@@ -1,8 +1,10 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import type { Usage } from '@earendil-works/pi-ai';
 import type { UsageState } from '@earendil-works/pi-durable';
 import type { AgentKey } from '../agent';
 import type { Db } from '../db/client';
-import { conversations, usage } from '../db/schema';
+import { chatCosts, chats, conversations, events, usage } from '../db/schema';
+import { findBusinessChat, isBusinessChatId } from './business';
 
 export type BudgetLimits = { user?: number; chat?: number };
 
@@ -13,13 +15,77 @@ function weekStart(now = new Date()) {
 }
 
 function totals(state: UsageState) {
-    const result = { input: 0, output: 0, cacheRead: 0 };
+    const result = { input: 0, output: 0, cacheRead: 0, costUsd: 0 };
     for (const counter of [...Object.values(state.models), ...Object.values(state.tools)]) {
         result.input += counter.input;
         result.output += counter.output;
         result.cacheRead += counter.cacheRead;
+        result.costUsd += counter.cost.total;
     }
     return result;
+}
+
+function forConversation(key: AgentKey) {
+    return and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId));
+}
+
+async function addUsage(
+    db: Pick<Db, 'insert'>,
+    userId: number,
+    accountChatId: number,
+    week: string,
+    delta: Pick<typeof usage.$inferInsert, 'inputTokens' | 'outputTokens' | 'cacheReadTokens'>,
+) {
+    await db
+        .insert(usage)
+        .values([
+            { accountType: 'user', accountId: userId, weekStart: week, ...delta },
+            { accountType: 'chat', accountId: accountChatId, weekStart: week, ...delta },
+        ])
+        .onConflictDoUpdate({
+            target: [usage.accountType, usage.accountId, usage.weekStart],
+            set: {
+                inputTokens: sql`${usage.inputTokens} + ${delta.inputTokens}`,
+                outputTokens: sql`${usage.outputTokens} + ${delta.outputTokens}`,
+                cacheReadTokens: sql`${usage.cacheReadTokens} + ${delta.cacheReadTokens}`,
+            },
+        });
+}
+
+async function addChatCost(db: Pick<Db, 'insert'>, chatId: number, week: string, costUsd: number) {
+    if (chatId === 0 || costUsd <= 0) return;
+    await db
+        .insert(chatCosts)
+        .values({ chatId, weekStart: week, costUsd })
+        .onConflictDoUpdate({
+            target: [chatCosts.chatId, chatCosts.weekStart],
+            set: { costUsd: sql`${chatCosts.costUsd} + ${costUsd}` },
+        });
+}
+
+export async function readChatUsage(db: Db, chatIds: number[]) {
+    const rows = await db
+        .select({
+            chatId: chats.id,
+            costUsd: chatCosts.costUsd,
+            lastActiveAt: sql`(
+                select ${events.occurredAt} from ${events}
+                where ${events.chatId} = ${chats.id}
+                order by ${events.occurredAt} desc limit 1
+            )`.mapWith(events.occurredAt),
+        })
+        .from(chats)
+        .leftJoin(
+            chatCosts,
+            and(eq(chatCosts.chatId, chats.id), eq(chatCosts.weekStart, weekStart())),
+        )
+        .where(inArray(chats.id, chatIds));
+    return new Map(
+        rows.map(({ chatId, costUsd, lastActiveAt }) => [
+            chatId,
+            { costUsd, lastActiveAt: lastActiveAt?.toISOString() ?? null },
+        ]),
+    );
 }
 
 export function createBudgets(db: Db, limits: BudgetLimits) {
@@ -45,10 +111,18 @@ export function createBudgets(db: Db, limits: BudgetLimits) {
         return Math.max(0, (100 * (limit - spent)) / limit);
     }
 
+    async function chatAccount(chatId: number) {
+        if (!isBusinessChatId(chatId)) return chatId;
+        const business = await findBusinessChat(db, chatId);
+        if (!business) throw new Error('Missing business chat for usage accounting');
+        return business.ownerChatId;
+    }
+
     async function status(chatId: number, userId: number) {
+        const accountId = limits.chat === undefined ? chatId : await chatAccount(chatId);
         const [user, chat] = await Promise.all([
             remaining('user', userId, limits.user),
-            remaining('chat', chatId, limits.chat),
+            remaining('chat', accountId, limits.chat),
         ]);
         return { user, chat };
     }
@@ -63,53 +137,51 @@ export function createBudgets(db: Db, limits: BudgetLimits) {
         const [conversation] = await db
             .select()
             .from(conversations)
-            .where(
-                and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)),
-            )
+            .where(forConversation(key))
             .limit(1);
         if (!conversation) throw new Error('Missing conversation for usage accounting');
+        const nextInput = Math.min(conversation.accountedInput, total.input);
+        const nextOutput = Math.min(conversation.accountedOutput, total.output);
+        const nextCacheRead = Math.min(conversation.accountedCacheRead, total.cacheRead);
+        const nextCostUsd = Math.min(conversation.accountedCostUsd ?? total.costUsd, total.costUsd);
+        if (
+            nextInput === conversation.accountedInput &&
+            nextOutput === conversation.accountedOutput &&
+            nextCacheRead === conversation.accountedCacheRead &&
+            nextCostUsd === conversation.accountedCostUsd
+        ) {
+            return;
+        }
         await db
             .update(conversations)
             .set({
-                accountedInput: Math.min(conversation.accountedInput, total.input),
-                accountedOutput: Math.min(conversation.accountedOutput, total.output),
-                accountedCacheRead: Math.min(conversation.accountedCacheRead, total.cacheRead),
+                accountedInput: nextInput,
+                accountedOutput: nextOutput,
+                accountedCacheRead: nextCacheRead,
+                accountedCostUsd: nextCostUsd,
             })
-            .where(
-                and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)),
-            );
+            .where(forConversation(key));
     }
 
-    async function start(key: AgentKey, eventId: number) {
-        await db
-            .update(conversations)
-            .set({ pendingRunEventId: eventId })
-            .where(
-                and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)),
-            );
+    async function setPending(key: AgentKey, pendingRunEventId: number | null) {
+        await db.update(conversations).set({ pendingRunEventId }).where(forConversation(key));
     }
 
-    async function abandon(key: AgentKey) {
-        await db
-            .update(conversations)
-            .set({ pendingRunEventId: null })
-            .where(
-                and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)),
-            );
-    }
-
-    async function record(key: AgentKey, userId: number, eventId: number, state: UsageState) {
+    async function record(
+        key: AgentKey,
+        userId: number,
+        eventId: number,
+        state: UsageState,
+        advanceContext = true,
+    ) {
         const total = totals(state);
+        const accountChatId = await chatAccount(key.chatId);
+        const week = weekStart();
         await db.transaction(async (tx) => {
             const [conversation] = await tx
                 .select()
                 .from(conversations)
-                .where(
-                    and(
-                        eq(conversations.chatId, key.chatId),
-                        eq(conversations.topicId, key.topicId),
-                    ),
-                )
+                .where(forConversation(key))
                 .limit(1);
             if (!conversation) throw new Error('Missing conversation for usage accounting');
 
@@ -118,71 +190,55 @@ export function createBudgets(db: Db, limits: BudgetLimits) {
                 outputTokens: Math.max(0, total.output - conversation.accountedOutput),
                 cacheReadTokens: Math.max(0, total.cacheRead - conversation.accountedCacheRead),
             };
-            for (const [accountType, accountId] of [
-                ['user', userId],
-                ['chat', key.chatId],
-            ] as const) {
-                await tx
-                    .insert(usage)
-                    .values({ accountType, accountId, weekStart: weekStart(), ...delta })
-                    .onConflictDoUpdate({
-                        target: [usage.accountType, usage.accountId, usage.weekStart],
-                        set: {
-                            inputTokens: sql`${usage.inputTokens} + ${delta.inputTokens}`,
-                            outputTokens: sql`${usage.outputTokens} + ${delta.outputTokens}`,
-                            cacheReadTokens: sql`${usage.cacheReadTokens} + ${delta.cacheReadTokens}`,
-                        },
-                    });
-            }
+            await addUsage(tx, userId, accountChatId, week, delta);
+            // Attribute cost to the originating chat, not the owner of a shared budget.
+            const costDelta = total.costUsd - (conversation.accountedCostUsd ?? total.costUsd);
+            await addChatCost(tx, key.chatId, week, costDelta);
 
             await tx
                 .update(conversations)
                 .set({
-                    contextEventId: Math.max(conversation.contextEventId, eventId),
+                    contextEventId: advanceContext
+                        ? Math.max(conversation.contextEventId, eventId)
+                        : conversation.contextEventId,
                     pendingRunEventId: null,
                     accountedInput: total.input,
                     accountedOutput: total.output,
                     accountedCacheRead: total.cacheRead,
+                    accountedCostUsd: total.costUsd,
                 })
-                .where(
-                    and(
-                        eq(conversations.chatId, key.chatId),
-                        eq(conversations.topicId, key.topicId),
-                    ),
-                );
+                .where(forConversation(key));
         });
     }
 
     async function recordStandalone(
         chatId: number,
         userId: number,
-        tokens: { input: number; output: number; cacheRead: number },
+        tokens: Pick<Usage, 'input' | 'output' | 'cacheRead'> & {
+            cost?: Pick<Usage['cost'], 'total'>;
+        },
     ) {
+        const accountChatId = await chatAccount(chatId);
+        const week = weekStart();
         const delta = {
             inputTokens: tokens.input,
             outputTokens: tokens.output,
             cacheReadTokens: tokens.cacheRead,
         };
         await db.transaction(async (tx) => {
-            for (const [accountType, accountId] of [
-                ['user', userId],
-                ['chat', chatId],
-            ] as const) {
-                await tx
-                    .insert(usage)
-                    .values({ accountType, accountId, weekStart: weekStart(), ...delta })
-                    .onConflictDoUpdate({
-                        target: [usage.accountType, usage.accountId, usage.weekStart],
-                        set: {
-                            inputTokens: sql`${usage.inputTokens} + ${delta.inputTokens}`,
-                            outputTokens: sql`${usage.outputTokens} + ${delta.outputTokens}`,
-                            cacheReadTokens: sql`${usage.cacheReadTokens} + ${delta.cacheReadTokens}`,
-                        },
-                    });
-            }
+            await addUsage(tx, userId, accountChatId, week, delta);
+            await addChatCost(tx, chatId, week, tokens.cost?.total ?? 0);
         });
     }
 
-    return { permits, reconcile, start, abandon, record, recordStandalone, status };
+    return {
+        permits,
+        reconcile,
+        start: setPending,
+        abandon: (key: AgentKey) => setPending(key, null),
+        record,
+        recordStandalone,
+        status,
+    };
 }
 export type Budgets = ReturnType<typeof createBudgets>;

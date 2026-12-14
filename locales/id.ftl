@@ -48,12 +48,13 @@ hatemode-off = Hatemode nonaktif.
 lobotomy-confirm = Kirim /lobotomy confirm untuk mereset sesi dan menghapus file workspace chat.
 lobotomy-reset-failed = Tidak dapat menghapus file workspace; sesi tidak direset.
 session-reset = Sesi direset.
-image-model-unsupported = Model yang dipilih tidak mendukung gambar. Pilih model yang mendukung gambar di pengaturan.
-image-history-unsupported = Percakapan ini berisi gambar yang tidak didukung model terpilih. Pilih model lain atau gunakan /forget.
-image-session-unsupported = Sesi ini berisi gambar yang tidak didukung model terpilih. Pilih model lain atau gunakan /forget.
-image-unavailable = Gambar ini tidak lagi tersedia atau melebihi batas 20 MB.
 reply-failed = Tidak dapat membuat balasan. Silakan coba lagi.
 reply-training-denied = OpenCode Go memblokir model ini karena model tersebut dilatih dengan data permintaan. Pilih model yang tidak ditandai sebagai pelatihan di pengaturan.
+trace-usage = Balas salah satu pesan saya dengan /trace.
+trace-missing = Tidak ada trace yang tercatat untuk balasan itu.
+trace-unavailable = Tautan Langfuse tidak tersedia saat ini.
+trace-pending = Menunggu trace muncul di Langfuse…
+trace-timeout = Trace belum muncul di Langfuse. Coba /trace lagi nanti.
 help = Perintah:
     /start — sapaan dan pengaturan (di chat pribadi)
     /help — tampilkan bantuan ini
@@ -68,3 +69,26 @@ help = Perintah:
     /shell <on|off> — aktif/nonaktifkan shell (khusus admin Slusha)
     /forget — mulai konteks percakapan baru
     /lobotomy confirm — reset konteks dan hapus file workspace
+business-connected = Slusha sekarang terhubung ke akun Telegram Business Anda dan akan membalas atas nama Anda di chat yang dipilih.
+
+    Apa yang disimpan dan alasannya:
+    • Pesan, suntingan, dan metadata lampiran di chat tersebut disimpan di basis data Slusha untuk menjaga konteks percakapan, mencari riwayat chat, dan menjalankan pengingat.
+    • Setiap chat memiliki sesi dan ruang kerja sandbox terpisah (file dan catatan seperti ~/memory.md) serta menggunakan pengaturan chat pribadi Anda (model, prompt, karakter, bahasa).
+    • Pesan dikirim ke penyedia model AI yang dikonfigurasi untuk menghasilkan balasan.
+    • Pesan yang dihapus akan dihapus dari konteks aktif dan riwayat yang tersimpan.
+    • Pelaporan trace (Langfuse) dinonaktifkan untuk chat bisnis — percakapan ini tidak dikirim ke Langfuse.
+
+    Anda dapat membatasi chat atau memutuskan bot kapan saja di Pengaturan Telegram → Telegram Business → Chatbots.
+business-connected-no-reply = Slusha terhubung ke akun Telegram Business Anda, tetapi izin membalas saat ini nonaktif, sehingga bot tidak akan membalas sampai Anda mengaktifkannya.
+
+    Apa yang disimpan dan alasannya:
+    • Pesan, suntingan, dan metadata lampiran di chat yang dipilih disimpan di basis data Slusha untuk menjaga konteks percakapan, mencari riwayat chat, dan menjalankan pengingat.
+    • Setiap chat memiliki sesi dan ruang kerja sandbox terpisah (file dan catatan seperti ~/memory.md) serta menggunakan pengaturan chat pribadi Anda (model, prompt, karakter, bahasa).
+    • Pesan dikirim ke penyedia model AI yang dikonfigurasi saat membalas.
+    • Pesan yang dihapus akan dihapus dari konteks aktif dan riwayat yang tersimpan.
+    • Pelaporan trace (Langfuse) dinonaktifkan untuk chat bisnis — percakapan ini tidak dikirim ke Langfuse.
+
+    Anda dapat mengubah izin, membatasi chat, atau memutuskan bot kapan saja di Pengaturan Telegram → Telegram Business → Chatbots.
+business-reply-enabled = Izin membalas kini aktif. Slusha akan menjawab atas nama Anda di chat Telegram Business yang dipilih.
+business-reply-disabled = Izin membalas dinonaktifkan. Slusha tidak akan membalas di chat Telegram Business Anda sampai Anda mengaktifkannya kembali.
+business-disconnected = Slusha telah diputuskan dari akun Telegram Business Anda dan tidak akan lagi membalas atas nama Anda.
