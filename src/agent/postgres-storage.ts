@@ -39,6 +39,12 @@ import type { Sql } from '../db/client';
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 type StoredEntry = { readonly entry: EntryRecord; readonly commitSeq: Seq };
+type Metadata = { next_id: string; next_seq: string };
+type RecordsByTable = {
+    pi_conversations: ConversationRecord;
+    pi_tasks: StoredTask;
+    pi_submissions: SubmissionRecord;
+};
 type Param = ParameterOrJSON<never>;
 type Queryable = {
     unsafe<Row extends object[]>(query: string, params?: Param[]): PromiseLike<Row>;
@@ -52,17 +58,6 @@ type EncodableValue =
     | JsonObject
     | readonly Op[];
 
-type TableNames = {
-    metadata: string;
-    recordIds: string;
-    conversations: string;
-    entries: string;
-    tasks: string;
-    submissions: string;
-    documents: string;
-    documentRevisions: string;
-};
-
 type DocumentAction = {
     create?: DocumentCreate;
     copy?: DocumentCopySource;
@@ -70,7 +65,20 @@ type DocumentAction = {
     retire: boolean;
 };
 
-const transientPgCodes = new Set(['40001', '40P01', '57P01']);
+const transientPgCodes = new Set([
+    '40001',
+    '40P01',
+    '57P01',
+    '57P02',
+    '57P03',
+    '08000',
+    '08003',
+    '08006',
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'CONNECTION_CLOSED',
+    'CONNECTION_ENDED',
+]);
 
 function idFromNumber<I extends Id<string>>(value: number): I {
     // SAFETY: numeric IDs stored in pi-durable tables are validated safe integers from this storage's allocator.
@@ -100,22 +108,6 @@ function checkAbort(context: Context) {
     if (context.abortSignal?.aborted) {
         throw context.abortSignal.reason ?? new DOMException('Aborted', 'AbortError');
     }
-}
-
-function createTables(prefix: string): TableNames {
-    if (prefix !== '' && !/^[a-z_][a-z0-9_]*$/.test(prefix)) {
-        throw new Error(`Invalid PostgreSQL table prefix: ${prefix}`);
-    }
-    return {
-        metadata: `${prefix}metadata`,
-        recordIds: `${prefix}record_ids`,
-        conversations: `${prefix}conversations`,
-        entries: `${prefix}entries`,
-        tasks: `${prefix}tasks`,
-        submissions: `${prefix}submissions`,
-        documents: `${prefix}documents`,
-        documentRevisions: `${prefix}document_revisions`,
-    };
 }
 
 function scanStart(
@@ -211,6 +203,13 @@ function isCurrentOnly(record: DocumentRecord | DocumentCreate) {
     return record.scope.kind !== 'conversation' || record.history === 'latest';
 }
 
+function documentVisibility(at: DocumentPoint, params: Param[]) {
+    if (at === 'current') return 'retired_at IS NULL';
+    params.push(at);
+    const point = `$${params.length}`;
+    return `created_at <= ${point} AND (retired_at IS NULL OR retired_at > ${point})`;
+}
+
 function isAliveAt(record: DocumentRecord, at: DocumentPoint) {
     if (at === 'current') return record.retiredAt === undefined;
     return record.createdAt <= at && (record.retiredAt === undefined || at < record.retiredAt);
@@ -255,40 +254,21 @@ function prepareDocumentActions(writes: readonly StorageWrite[]): Map<DocumentId
             actions.set(id, action);
         }
 
-        switch (write.type) {
-            case 'document.create':
-                if (
-                    action.create !== undefined ||
-                    action.content !== undefined ||
-                    action.copy !== undefined
-                ) {
-                    throw new Error(`Document ${id} has more than one content command`);
-                }
-                action.create = write.record;
-                action.content = write.content;
-                break;
-            case 'document.copy':
-                if (
-                    action.create !== undefined ||
-                    action.content !== undefined ||
-                    action.copy !== undefined
-                ) {
-                    throw new Error(`Document ${id} has more than one content command`);
-                }
-                action.create = write.record;
-                action.copy = write.source;
-                break;
-            case 'document.change':
-                if (action.content !== undefined || action.copy !== undefined) {
-                    throw new Error(`Document ${id} has more than one content command`);
-                }
-                action.content = write.content;
-                break;
-            case 'document.retire':
-                if (action.retire) throw new Error(`Document ${id} is retired more than once`);
-                action.retire = true;
-                break;
+        if (write.type === 'document.retire') {
+            if (action.retire) throw new Error(`Document ${id} is retired more than once`);
+            action.retire = true;
+            continue;
         }
+        if (
+            action.create !== undefined ||
+            action.content !== undefined ||
+            action.copy !== undefined
+        ) {
+            throw new Error(`Document ${id} has more than one content command`);
+        }
+        if (write.type !== 'document.change') action.create = write.record;
+        if (write.type === 'document.copy') action.copy = write.source;
+        else action.content = write.content;
     }
 
     return actions;
@@ -346,11 +326,7 @@ class CommitState {
         this.#current = current;
     }
 
-    static async read(
-        tx: Queryable,
-        tables: TableNames,
-        batches: readonly (readonly StorageWrite[])[],
-    ) {
+    static async read(tx: Queryable, batches: readonly (readonly StorageWrite[])[]) {
         const ids = new Set<number>();
         const documentIds = new Set<DocumentId>();
         const deltaIds = new Set<DocumentId>();
@@ -382,7 +358,7 @@ class CommitState {
         const recordIds = new Map<number, string>();
         if (ids.size > 0) {
             const rows = await tx.unsafe<{ id: string; record_type: string }[]>(
-                `SELECT id, record_type FROM ${tables.recordIds} WHERE id = ANY($1::bigint[])`,
+                `SELECT id, record_type FROM pi_record_ids WHERE id = ANY($1::bigint[])`,
                 [pgBigintArray([...ids])],
             );
             for (const row of rows) recordIds.set(Number(row.id), row.record_type);
@@ -391,7 +367,7 @@ class CommitState {
         const documents = new Map<DocumentId, DocumentRecord>();
         if (documentIds.size > 0) {
             const rows = await tx.unsafe<{ record: string }[]>(
-                `SELECT record FROM ${tables.documents} WHERE id = ANY($1::bigint[])`,
+                `SELECT record FROM pi_documents WHERE id = ANY($1::bigint[])`,
                 [pgBigintArray([...documentIds])],
             );
             for (const row of rows) {
@@ -404,7 +380,7 @@ class CommitState {
         if (deltaIds.size > 0) {
             const rows = await tx.unsafe<{ document_id: string; version: number | null }[]>(
                 `SELECT requested.document_id, (
-                    SELECT version FROM ${tables.documentRevisions}
+                    SELECT version FROM pi_document_revisions
                     WHERE document_id = requested.document_id ORDER BY seq DESC LIMIT 1
                 ) AS version FROM UNNEST($1::bigint[]) AS requested(document_id)`,
                 [pgBigintArray([...deltaIds])],
@@ -442,7 +418,7 @@ class CommitState {
                 `SELECT d.id, d.kind, d.scope_kind, d.owner_id, d.family, d.key_value
                 FROM (VALUES ${tuples.join(', ')})
                     AS a(kind, scope_kind, owner_id, family, key_value)
-                JOIN ${tables.documents} AS d
+                JOIN pi_documents AS d
                     ON d.kind = a.kind AND d.scope_kind = a.scope_kind
                     AND d.owner_id = a.owner_id AND d.family = a.family AND d.key_value = a.key_value
                 WHERE d.retired_at IS NULL`,
@@ -617,17 +593,17 @@ class PendingWrites {
         this.#revisions.delete(id);
     }
 
-    async flush(tx: Queryable, tables: TableNames) {
+    async flush(tx: Queryable) {
         await insertRows(
             tx,
-            tables.recordIds,
+            'pi_record_ids',
             ['id', 'record_type'],
-            [...this.#recordIds.entries()].map(([id, type]) => [id, type]),
+            [...this.#recordIds],
             'ON CONFLICT (id) DO NOTHING',
         );
         await insertRows(
             tx,
-            tables.conversations,
+            'pi_conversations',
             ['id', 'owner_conversation_id', 'owner_task_id', 'record'],
             this.#conversations.map((item) => [
                 item.id,
@@ -638,7 +614,7 @@ class PendingWrites {
         );
         await insertRows(
             tx,
-            tables.entries,
+            'pi_entries',
             ['id', 'conversation_id', 'head', 'commit_seq', 'record'],
             this.#entries.map(({ entry, seq }) => [
                 entry.id,
@@ -650,7 +626,7 @@ class PendingWrites {
         );
         await insertRows(
             tx,
-            tables.tasks,
+            'pi_tasks',
             ['id', 'conversation_id', 'kind', 'status', 'abort_requested', 'background', 'record'],
             [...this.#tasks.values()].map((item) => [
                 item.id,
@@ -667,11 +643,12 @@ class PendingWrites {
                 status = EXCLUDED.status,
                 abort_requested = EXCLUDED.abort_requested,
                 background = EXCLUDED.background,
-                record = EXCLUDED.record`,
+                record = EXCLUDED.record,
+                updated_at = now()`,
         );
         await insertRows(
             tx,
-            tables.submissions,
+            'pi_submissions',
             ['id', 'conversation_id', 'request_id', 'status', 'record'],
             [...this.#submissions.values()].map((item) => [
                 item.id,
@@ -684,11 +661,12 @@ class PendingWrites {
                 conversation_id = EXCLUDED.conversation_id,
                 request_id = EXCLUDED.request_id,
                 status = EXCLUDED.status,
-                record = EXCLUDED.record`,
+                record = EXCLUDED.record,
+                updated_at = now()`,
         );
         await insertRows(
             tx,
-            tables.documents,
+            'pi_documents',
             [
                 'id',
                 'kind',
@@ -720,14 +698,14 @@ class PendingWrites {
         );
         if (this.#cleared.size > 0) {
             await tx.unsafe(
-                `DELETE FROM ${tables.documentRevisions} WHERE document_id = ANY($1::bigint[])`,
+                `DELETE FROM pi_document_revisions WHERE document_id = ANY($1::bigint[])`,
                 [pgBigintArray([...this.#cleared])],
             );
         }
         const revisions = [...this.#revisions.values()].flat();
         await insertRows(
             tx,
-            tables.documentRevisions,
+            'pi_document_revisions',
             ['document_id', 'seq', 'kind', 'version', 'content'],
             revisions.map((rev) => [rev.documentId, rev.seq, rev.kind, rev.version, rev.content]),
         );
@@ -745,63 +723,67 @@ class PendingWrites {
 
 function isTransientPgError(error: Error): boolean {
     const code = 'code' in error ? String(error.code) : '';
-    return transientPgCodes.has(code) || code === 'ECONNRESET';
+    return transientPgCodes.has(code);
 }
-
-export type PostgresStorageOptions = {
-    prefix?: string;
-    ownClient?: boolean;
-};
 
 /** PostgreSQL implementation of pi-durable's Storage contract. */
 export class PostgresStorage implements Storage {
     readonly #sql: Sql;
-    readonly #tables: TableNames;
-    readonly #ownClient: boolean;
     #nextId: number;
-    #closed = false;
     #closing?: Promise<void>;
-    #admittedReads = 0;
-    #readsDrained?: () => void;
+    #inFlight = 0;
+    #drained?: () => void;
 
-    private constructor(sql: Sql, tables: TableNames, nextId: number, ownClient: boolean) {
+    private constructor(sql: Sql, nextId: number) {
         this.#sql = sql;
-        this.#tables = tables;
         this.#nextId = nextId;
-        this.#ownClient = ownClient;
     }
 
-    static async open(sql: Sql, options: PostgresStorageOptions = {}): Promise<PostgresStorage> {
-        const tables = createTables(options.prefix ?? 'pi_');
-        const ownClient = options.ownClient === true;
-        try {
-            let metadata: { next_id: string; next_seq: string } | undefined;
-            try {
-                [metadata] = await sql.unsafe<{ next_id: string; next_seq: string }[]>(
-                    `SELECT next_id, next_seq FROM ${tables.metadata} WHERE singleton = 1`,
-                );
-            } catch (error) {
-                const code = error instanceof Error && 'code' in error ? String(error.code) : '';
-                if (code !== '42P01') throw error;
-            }
-            if (!metadata) {
-                await ensureSchema(sql, tables);
-                [metadata] = await sql.unsafe<{ next_id: string; next_seq: string }[]>(
-                    `SELECT next_id, next_seq FROM ${tables.metadata} WHERE singleton = 1`,
-                );
-            }
-            if (!metadata) throw new Error('Durable PostgreSQL metadata is missing');
-            return new PostgresStorage(sql, tables, Number(metadata.next_id), ownClient);
-        } catch (error) {
-            if (ownClient) {
-                try {
-                    await sql.end();
-                } catch {
-                    // Preserve the initialization failure.
-                }
-            }
-            throw error;
+    static async open(sql: Sql): Promise<PostgresStorage> {
+        function readMetadata() {
+            return sql.unsafe<Metadata[]>(
+                `SELECT next_id, next_seq FROM pi_metadata WHERE singleton = 1`,
+            );
         }
+        let metadata: Metadata | undefined;
+        try {
+            [metadata] = await readMetadata();
+        } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === '42P01')) throw error;
+        }
+        if (!metadata) {
+            await ensureSchema(sql);
+            [metadata] = await readMetadata();
+        }
+        if (!metadata) throw new Error('Durable PostgreSQL metadata is missing');
+        await ensureRetentionSchema(sql);
+        return new PostgresStorage(sql, Number(metadata.next_id));
+    }
+
+    async retain(cutoff: Date, _context: Context): Promise<void> {
+        await this.#admit(async () => {
+            await this.#sql.begin(async (tx) => {
+                await tx.unsafe(`SELECT singleton FROM pi_metadata WHERE singleton = 1 FOR UPDATE`);
+                await tx.unsafe(`DELETE FROM pi_entries e USING (
+                    SELECT DISTINCT ON (conversation_id) conversation_id, head
+                    FROM pi_entries WHERE head IS NOT NULL
+                    ORDER BY conversation_id, id DESC
+                ) h WHERE e.conversation_id = h.conversation_id AND e.id < h.head
+                    AND NOT EXISTS (SELECT 1 FROM pi_tasks t WHERE t.conversation_id = e.conversation_id AND t.status <> 'terminal')
+                    AND NOT EXISTS (SELECT 1 FROM pi_submissions s WHERE s.conversation_id = e.conversation_id AND s.status IN ('queued', 'placed'))
+                    AND NOT EXISTS (SELECT 1 FROM pi_conversations c WHERE (c.record::jsonb->'parent'->>'conversationId')::bigint = e.conversation_id)`);
+                await tx.unsafe(
+                    `DELETE FROM pi_tasks t WHERE t.status = 'terminal' AND t.updated_at < $1
+                    AND NOT EXISTS (SELECT 1 FROM pi_tasks active WHERE active.conversation_id = t.conversation_id AND active.status <> 'terminal')
+                    AND NOT EXISTS (SELECT 1 FROM pi_conversations c WHERE c.owner_task_id = t.id)`,
+                    [cutoff.toISOString()],
+                );
+                await tx.unsafe(
+                    `DELETE FROM pi_submissions WHERE status IN ('done', 'unanswered') AND updated_at < $1`,
+                    [cutoff.toISOString()],
+                );
+            });
+        });
     }
 
     async commit(
@@ -809,60 +791,46 @@ export class PostgresStorage implements Storage {
         receive: (index: number, seq: Seq) => void,
         _context: Context,
     ): Promise<CommitResult> {
-        this.#assertOpen();
-        for (let attempt = 0; ; attempt++) {
+        return this.#admit(async () => {
             const seqs: Seq[] = [];
             let refused: { error: unknown } | undefined;
             let candidateNextId = this.#nextId;
-            try {
-                await this.#sql.begin(async (tx) => {
-                    const [metadata] = await tx.unsafe<{ next_id: string; next_seq: string }[]>(
-                        `SELECT next_id, next_seq FROM ${this.#tables.metadata} WHERE singleton = 1 FOR UPDATE`,
-                    );
-                    if (!metadata) throw new Error('Durable PostgreSQL metadata is missing');
-                    let next = Number(metadata.next_seq);
-                    const state = await CommitState.read(tx, this.#tables, batches);
-                    const pending = new PendingWrites();
+            await this.#sql.begin(async (tx) => {
+                const [metadata] = await tx.unsafe<Metadata[]>(
+                    `SELECT next_id, next_seq FROM pi_metadata WHERE singleton = 1 FOR UPDATE`,
+                );
+                if (!metadata) throw new Error('Durable PostgreSQL metadata is missing');
+                let next = Number(metadata.next_seq);
+                const state = await CommitState.read(tx, batches);
+                const pending = new PendingWrites();
 
-                    for (const writes of batches) {
-                        const checked = await this.#checkBatch(tx, state, pending, writes);
-                        if ('refused' in checked) {
-                            refused = { error: checked.refused };
-                            break;
-                        }
-                        const seq = seqFromNumber(next++);
-                        state.apply(writes, checked.actions, seq);
-                        pending.add(writes, checked.actions, seq, state);
-                        seqs.push(seq);
-                        candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
+                for (const writes of batches) {
+                    const checked = await this.#checkBatch(tx, state, pending, writes);
+                    if ('refused' in checked) {
+                        refused = { error: checked.refused };
+                        break;
                     }
-
-                    await pending.flush(tx, this.#tables);
-                    if (seqs.length > 0) {
-                        await tx.unsafe(
-                            `UPDATE ${this.#tables.metadata} SET next_id = $1, next_seq = $2 WHERE singleton = 1`,
-                            [Math.max(Number(metadata.next_id), candidateNextId), next],
-                        );
-                    }
-                });
-                this.#nextId = Math.max(this.#nextId, candidateNextId);
-                for (const [index, seq] of seqs.entries()) receive(index, seq);
-                return refused === undefined
-                    ? { stored: seqs.length }
-                    : { stored: seqs.length, refused: refused.error };
-            } catch (error) {
-                if (
-                    attempt < 2 &&
-                    error instanceof Error &&
-                    isTransientPgError(error) &&
-                    !this.#closed
-                ) {
-                    await Bun.sleep(25 * (attempt + 1));
-                    continue;
+                    const seq = seqFromNumber(next++);
+                    state.apply(writes, checked.actions, seq);
+                    pending.add(writes, checked.actions, seq, state);
+                    seqs.push(seq);
+                    candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
                 }
-                throw error;
-            }
-        }
+
+                await pending.flush(tx);
+                if (seqs.length > 0) {
+                    await tx.unsafe(
+                        `UPDATE pi_metadata SET next_id = $1, next_seq = $2 WHERE singleton = 1`,
+                        [Math.max(Number(metadata.next_id), candidateNextId), next],
+                    );
+                }
+            });
+            this.#nextId = Math.max(this.#nextId, candidateNextId);
+            for (const [index, seq] of seqs.entries()) receive(index, seq);
+            return refused === undefined
+                ? { stored: seqs.length }
+                : { stored: seqs.length, refused: refused.error };
+        });
     }
 
     async mintId<I extends Id<string>>(): Promise<I> {
@@ -871,48 +839,21 @@ export class PostgresStorage implements Storage {
         return idFromNumber<I>(this.#nextId++);
     }
 
-    async conversation(
-        id: ConversationId,
-        context: Context,
-    ): Promise<ConversationRecord | undefined> {
-        this.#assertOpen();
-        checkAbort(context);
-        return this.#readConversation(this.#sql, id);
+    conversation(id: ConversationId, context: Context): Promise<ConversationRecord | undefined> {
+        return this.#admitRead(context, () => this.#readRecord('pi_conversations', id));
     }
 
-    async scanConversations(
+    scanConversations(
         query: ConversationQuery,
         limit: number,
         cursor: Cursor | undefined,
         context: Context,
     ): Promise<Page<ConversationRecord, Cursor>> {
-        this.#assertOpen();
-        checkAbort(context);
-        const start = scanStart(query.order, cursor, 'ascending');
-        const params: Param[] = [
-            start.order === 'ascending'
-                ? (start.after ?? -1)
-                : (start.after ?? Number.MAX_SAFE_INTEGER),
-        ];
-        const clauses = [start.order === 'ascending' ? 'id > $1' : 'id < $1'];
-        if (query.ownerConversationId !== undefined) {
-            params.push(query.ownerConversationId);
-            clauses.push(`owner_conversation_id = $${params.length}`);
-        }
-        if (query.ownerTaskId !== undefined) {
-            params.push(query.ownerTaskId);
-            clauses.push(`owner_task_id = $${params.length}`);
-        }
-        params.push(limit + 1);
-        const direction = start.order === 'ascending' ? 'ASC' : 'DESC';
-        const rows = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.conversations} WHERE ${clauses.join(' AND ')} ORDER BY id ${direction} LIMIT $${params.length}`,
-            params,
-        );
-        return page(
-            rows.map((row) => parseJson<ConversationRecord>(row.record)),
-            limit,
-            start.order,
+        return this.#admitRead(context, () =>
+            this.#scan('pi_conversations', query.order, limit, cursor, {
+                owner_conversation_id: query.ownerConversationId,
+                owner_task_id: query.ownerTaskId,
+            }),
         );
     }
 
@@ -953,156 +894,79 @@ export class PostgresStorage implements Storage {
         return this.#admitRead(context, () => this.#readEntries(query, limit, cursor));
     }
 
-    async task(id: TaskId, context: Context): Promise<StoredTask | undefined> {
-        this.#assertOpen();
-        checkAbort(context);
-        const [row] = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.tasks} WHERE id = $1`,
-            [id],
-        );
-        return row ? parseJson<StoredTask>(row.record) : undefined;
+    task(id: TaskId, context: Context): Promise<StoredTask | undefined> {
+        return this.#admitRead(context, () => this.#readRecord('pi_tasks', id));
     }
 
-    async scanTasks(
+    scanTasks(
         query: TaskQuery,
         limit: number,
         cursor: Cursor | undefined,
         context: Context,
     ): Promise<Page<StoredTask, Cursor>> {
-        this.#assertOpen();
-        checkAbort(context);
-
-        const start = scanStart(query.order, cursor, 'ascending');
-        const params: Param[] = [
-            start.order === 'ascending'
-                ? (start.after ?? -1)
-                : (start.after ?? Number.MAX_SAFE_INTEGER),
-        ];
-        const clauses = [start.order === 'ascending' ? 'id > $1' : 'id < $1'];
-
-        if (query.conversationId !== undefined) {
-            params.push(query.conversationId);
-            clauses.push(`conversation_id = $${params.length}`);
-        }
-        if (query.kind !== undefined) {
-            params.push(encodeIndexedString(query.kind));
-            clauses.push(`kind = $${params.length}`);
-        }
-        if (query.status !== undefined) {
-            params.push(query.status);
-            clauses.push(`status = $${params.length}`);
-        }
-        if (query.abortRequested !== undefined) {
-            params.push(query.abortRequested);
-            clauses.push(`abort_requested = $${params.length}`);
-        }
-        if (query.background !== undefined) {
-            params.push(query.background);
-            clauses.push(`background = $${params.length}`);
-        }
-
-        params.push(limit + 1);
-        const direction = start.order === 'ascending' ? 'ASC' : 'DESC';
-        const rows = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.tasks} WHERE ${clauses.join(' AND ')} ORDER BY id ${direction} LIMIT $${params.length}`,
-            params,
-        );
-        return page(
-            rows.map((row) => parseJson<StoredTask>(row.record)),
-            limit,
-            start.order,
+        return this.#admitRead(context, () =>
+            this.#scan('pi_tasks', query.order, limit, cursor, {
+                conversation_id: query.conversationId,
+                kind: query.kind === undefined ? undefined : encodeIndexedString(query.kind),
+                status: query.status,
+                abort_requested: query.abortRequested,
+                background: query.background,
+            }),
         );
     }
 
-    async submission(id: SubmissionId, context: Context): Promise<SubmissionRecord | undefined> {
-        this.#assertOpen();
-        checkAbort(context);
-        const [row] = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.submissions} WHERE id = $1`,
-            [id],
-        );
-        return row ? parseJson<SubmissionRecord>(row.record) : undefined;
+    submission(id: SubmissionId, context: Context): Promise<SubmissionRecord | undefined> {
+        return this.#admitRead(context, () => this.#readRecord('pi_submissions', id));
     }
 
-    async scanSubmissions(
+    scanSubmissions(
         query: SubmissionQuery,
         limit: number,
         cursor: Cursor | undefined,
         context: Context,
     ): Promise<Page<SubmissionRecord, Cursor>> {
-        this.#assertOpen();
-        checkAbort(context);
-        const start = scanStart(query.order, cursor, 'ascending');
-        const params: Param[] = [
-            start.order === 'ascending'
-                ? (start.after ?? -1)
-                : (start.after ?? Number.MAX_SAFE_INTEGER),
-        ];
-        const clauses = [start.order === 'ascending' ? 'id > $1' : 'id < $1'];
-        if (query.conversationId !== undefined) {
-            params.push(query.conversationId);
-            clauses.push(`conversation_id = $${params.length}`);
-        }
-        if (query.status !== undefined) {
-            params.push(query.status);
-            clauses.push(`status = $${params.length}`);
-        }
-        params.push(limit + 1);
-        const direction = start.order === 'ascending' ? 'ASC' : 'DESC';
-        const rows = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.submissions} WHERE ${clauses.join(' AND ')} ORDER BY id ${direction} LIMIT $${params.length}`,
-            params,
-        );
-        return page(
-            rows.map((row) => parseJson<SubmissionRecord>(row.record)),
-            limit,
-            start.order,
+        return this.#admitRead(context, () =>
+            this.#scan('pi_submissions', query.order, limit, cursor, {
+                conversation_id: query.conversationId,
+                status: query.status,
+            }),
         );
     }
 
-    async submissionByRequest(
+    submissionByRequest(
         conversationId: ConversationId,
         requestId: string,
         context: Context,
     ): Promise<SubmissionRecord | undefined> {
-        this.#assertOpen();
-        checkAbort(context);
-        const [row] = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.submissions} WHERE conversation_id = $1 AND request_id = $2`,
-            [conversationId, encodeIndexedString(requestId)],
-        );
-        return row ? parseJson<SubmissionRecord>(row.record) : undefined;
+        return this.#admitRead(context, async () => {
+            const [row] = await this.#sql.unsafe<{ record: string }[]>(
+                `SELECT record FROM pi_submissions WHERE conversation_id = $1 AND request_id = $2`,
+                [conversationId, encodeIndexedString(requestId)],
+            );
+            return row ? parseJson<SubmissionRecord>(row.record) : undefined;
+        });
     }
 
-    async findDocument(
+    findDocument(
         address: DocumentAddress,
         at: DocumentPoint,
         context: Context,
     ): Promise<DocumentRecord | undefined> {
-        this.#assertOpen();
-        checkAbort(context);
-        const parts = addressParts(address);
-        const params: Param[] = [
-            parts.kind,
-            parts.scopeKind,
-            parts.ownerId,
-            parts.family,
-            parts.keyValue,
-        ];
-        let sql: string;
-        if (at === 'current') {
-            sql = `SELECT record FROM ${this.#tables.documents}
+        return this.#admitRead(context, async () => {
+            const parts = addressParts(address);
+            const params: Param[] = [
+                parts.kind,
+                parts.scopeKind,
+                parts.ownerId,
+                parts.family,
+                parts.keyValue,
+            ];
+            const sql = `SELECT record FROM pi_documents
                 WHERE kind = $1 AND scope_kind = $2 AND owner_id = $3 AND family = $4 AND key_value = $5
-                AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1`;
-        } else {
-            params.push(at);
-            sql = `SELECT record FROM ${this.#tables.documents}
-                WHERE kind = $1 AND scope_kind = $2 AND owner_id = $3 AND family = $4 AND key_value = $5
-                AND created_at <= $6 AND (retired_at IS NULL OR retired_at > $6)
-                ORDER BY created_at DESC LIMIT 1`;
-        }
-        const [row] = await this.#sql.unsafe<{ record: string }[]>(sql, params);
-        return row ? parseJson<DocumentRecord>(row.record) : undefined;
+                AND ${documentVisibility(at, params)} ORDER BY created_at DESC LIMIT 1`;
+            const [row] = await this.#sql.unsafe<{ record: string }[]>(sql, params);
+            return row ? parseJson<DocumentRecord>(row.record) : undefined;
+        });
     }
 
     document(
@@ -1110,83 +974,111 @@ export class PostgresStorage implements Storage {
         at: DocumentPoint,
         context: Context,
     ): Promise<StoredDocument | undefined> {
-        return this.#admitRead(context, () =>
-            this.#sql.begin('ISOLATION LEVEL REPEATABLE READ READ ONLY', (tx) =>
-                this.#materializeDocument(tx, id, at),
-            ),
-        );
+        return this.#admitRead(context, () => this.#materializeDocument(this.#sql, id, at));
     }
 
-    async scanDocuments(
+    scanDocuments(
         query: DocumentQuery,
         limit: number,
         cursor: Cursor | undefined,
         context: Context,
     ): Promise<Page<DocumentRecord, Cursor>> {
-        this.#assertOpen();
-        checkAbort(context);
-        const scope = scopeColumns(query.scope);
-        const params: Param[] = [scope.scopeKind, scope.ownerId, cursorId(cursor) ?? -1];
-        const clauses = ['scope_kind = $1', 'owner_id = $2', 'id > $3'];
-        if (query.kind !== undefined) {
-            params.push(encodeIndexedString(query.kind));
-            clauses.push(`kind = $${params.length}`);
-        }
-        if (query.at === 'current') {
-            clauses.push('retired_at IS NULL');
-        } else {
-            params.push(query.at);
-            const atParam = `$${params.length}`;
-            clauses.push(
-                `created_at <= ${atParam}`,
-                `(retired_at IS NULL OR retired_at > ${atParam})`,
+        return this.#admitRead(context, async () => {
+            const scope = scopeColumns(query.scope);
+            const params: Param[] = [scope.scopeKind, scope.ownerId, cursorId(cursor) ?? -1];
+            const clauses = ['scope_kind = $1', 'owner_id = $2', 'id > $3'];
+            if (query.kind !== undefined) {
+                params.push(encodeIndexedString(query.kind));
+                clauses.push(`kind = $${params.length}`);
+            }
+            clauses.push(documentVisibility(query.at, params));
+            params.push(limit + 1);
+            const rows = await this.#sql.unsafe<{ record: string }[]>(
+                `SELECT record FROM pi_documents WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT $${params.length}`,
+                params,
             );
-        }
-        params.push(limit + 1);
-        const rows = await this.#sql.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.documents} WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT $${params.length}`,
-            params,
-        );
-        return page(
-            rows.map((row) => parseJson<DocumentRecord>(row.record)),
-            limit,
-        );
+            return page(
+                rows.map((row) => parseJson<DocumentRecord>(row.record)),
+                limit,
+            );
+        });
     }
 
     close(_context: Context): Promise<void> {
-        if (this.#closing === undefined) {
-            this.#closed = true;
-            this.#closing = this.#drainAndClose();
-        }
+        this.#closing ??= new Promise<void>((resolve) => {
+            if (this.#inFlight === 0) resolve();
+            else this.#drained = resolve;
+        });
         return this.#closing;
     }
 
-    async #drainAndClose() {
-        if (this.#admittedReads > 0) {
-            await new Promise<void>((resolve) => {
-                this.#readsDrained = resolve;
-            });
-        }
-        if (this.#ownClient) await this.#sql.end();
-    }
-
-    async #admitRead<T>(context: Context, read: () => Promise<T>): Promise<T> {
+    async #admit<T>(operation: () => Promise<T>): Promise<T> {
         this.#assertOpen();
-        checkAbort(context);
-        this.#admittedReads++;
+        this.#inFlight++;
         try {
-            return await read();
+            return await operation();
         } finally {
-            if (--this.#admittedReads === 0) this.#readsDrained?.();
+            if (--this.#inFlight === 0) this.#drained?.();
         }
     }
 
-    async #readConversation(tx: Queryable, id: ConversationId) {
-        const [row] = await tx.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.conversations} WHERE id = $1`,
+    #admitRead<T>(context: Context, read: () => Promise<T>): Promise<T> {
+        return this.#admit(async () => {
+            checkAbort(context);
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    return await read();
+                } catch (error) {
+                    if (
+                        attempt >= 3 ||
+                        !(error instanceof Error) ||
+                        !isTransientPgError(error) ||
+                        this.#closing
+                    ) {
+                        throw error;
+                    }
+                    checkAbort(context);
+                    await Bun.sleep(25 * (attempt + 1));
+                }
+            }
+        });
+    }
+
+    async #scan<K extends keyof RecordsByTable>(
+        table: K,
+        requested: ScanOrder | undefined,
+        limit: number,
+        cursor: Cursor | undefined,
+        filters: Record<string, Param | undefined>,
+    ): Promise<Page<RecordsByTable[K], Cursor>> {
+        const { order, after } = scanStart(requested, cursor, 'ascending');
+        const ascending = order === 'ascending';
+        const params: Param[] = [after ?? (ascending ? -1 : Number.MAX_SAFE_INTEGER)];
+        const clauses = [ascending ? 'id > $1' : 'id < $1'];
+        for (const [column, value] of Object.entries(filters)) {
+            if (value === undefined) continue;
+            params.push(value);
+            clauses.push(`${column} = $${params.length}`);
+        }
+        params.push(limit + 1);
+        const direction = ascending ? 'ASC' : 'DESC';
+        const rows = await this.#sql.unsafe<{ record: string }[]>(
+            `SELECT record FROM ${table} WHERE ${clauses.join(' AND ')} ORDER BY id ${direction} LIMIT $${params.length}`,
+            params,
+        );
+        return page(
+            rows.map((row) => parseJson<RecordsByTable[K]>(row.record)),
+            limit,
+            order,
+        );
+    }
+
+    async #readRecord<K extends keyof RecordsByTable>(table: K, id: number) {
+        const [row] = await this.#sql.unsafe<{ record: string }[]>(
+            `SELECT record FROM ${table} WHERE id = $1`,
             [id],
         );
-        return row ? parseJson<ConversationRecord>(row.record) : undefined;
+        return row ? parseJson<RecordsByTable[K]>(row.record) : undefined;
     }
 
     async #readEntry(
@@ -1205,13 +1097,13 @@ export class PostgresStorage implements Storage {
         let conversation: ConversationRecord | undefined;
         if (context !== undefined) {
             const conversationId = idFromNumber<ConversationId>(idOrConversationId);
-            conversation = await this.#readConversation(this.#sql, conversationId);
+            conversation = await this.#readRecord('pi_conversations', conversationId);
             if (!conversation) {
                 throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
             }
         }
         const [row] = await this.#sql.unsafe<{ record: string; commit_seq: string }[]>(
-            `SELECT record, commit_seq FROM ${this.#tables.entries} WHERE id = $1`,
+            `SELECT record, commit_seq FROM pi_entries WHERE id = $1`,
             [id],
         );
         if (!row) return undefined;
@@ -1221,8 +1113,8 @@ export class PostgresStorage implements Storage {
             while (conversation.id !== entry.conversationId) {
                 if (conversation.parent === undefined) return undefined;
                 upperEntryId = Math.min(upperEntryId, conversation.parent.at);
-                conversation = await this.#readConversation(
-                    this.#sql,
+                conversation = await this.#readRecord(
+                    'pi_conversations',
                     conversation.parent.conversationId,
                 );
                 if (!conversation) return undefined;
@@ -1236,7 +1128,7 @@ export class PostgresStorage implements Storage {
         conversationId: ConversationId,
         atOrBeforeEntryId: EntryId | undefined,
     ): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
-        let conversation = await this.#readConversation(this.#sql, conversationId);
+        let conversation = await this.#readRecord('pi_conversations', conversationId);
         if (!conversation) {
             throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
         }
@@ -1245,11 +1137,11 @@ export class PostgresStorage implements Storage {
             const rows =
                 upper === undefined
                     ? await this.#sql.unsafe<{ record: string }[]>(
-                          `SELECT record FROM ${this.#tables.entries} WHERE conversation_id = $1 AND head IS NOT NULL ORDER BY id DESC LIMIT 1`,
+                          `SELECT record FROM pi_entries WHERE conversation_id = $1 AND head IS NOT NULL ORDER BY id DESC LIMIT 1`,
                           [conversation.id],
                       )
                     : await this.#sql.unsafe<{ record: string }[]>(
-                          `SELECT record FROM ${this.#tables.entries} WHERE conversation_id = $1 AND head IS NOT NULL AND id <= $2 ORDER BY id DESC LIMIT 1`,
+                          `SELECT record FROM pi_entries WHERE conversation_id = $1 AND head IS NOT NULL AND id <= $2 ORDER BY id DESC LIMIT 1`,
                           [conversation.id, upper],
                       );
             if (rows[0]) {
@@ -1260,8 +1152,8 @@ export class PostgresStorage implements Storage {
                 upper === undefined
                     ? conversation.parent.at
                     : idFromNumber<EntryId>(Math.min(upper, conversation.parent.at));
-            conversation = await this.#readConversation(
-                this.#sql,
+            conversation = await this.#readRecord(
+                'pi_conversations',
                 conversation.parent.conversationId,
             );
         }
@@ -1274,96 +1166,57 @@ export class PostgresStorage implements Storage {
         cursor: Cursor | undefined,
     ): Promise<Page<EntryRecord, Cursor>> {
         const { order, after } = scanStart(query.order, cursor, 'descending');
-        if (order === 'ascending') return this.#readEntriesAscending(query, limit, after);
-
-        let conversation = await this.#readConversation(this.#sql, query.conversationId);
+        let conversation = await this.#readRecord('pi_conversations', query.conversationId);
         if (!conversation) {
             throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
         }
-        let upper: number | undefined = query.maxEntryId;
-        if (after !== undefined) upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, after - 1);
-        const values: EntryRecord[] = [];
-        while (conversation) {
-            const params: Param[] = [conversation.id];
-            const clauses = ['conversation_id = $1'];
-            if (query.minEntryId !== undefined) {
-                params.push(query.minEntryId);
-                clauses.push(`id >= $${params.length}`);
-            }
-            if (upper !== undefined) {
-                params.push(upper);
-                clauses.push(`id <= $${params.length}`);
-            }
-            params.push(limit + 1 - values.length);
-            const rows = await this.#sql.unsafe<{ record: string }[]>(
-                `SELECT record FROM ${this.#tables.entries} WHERE ${clauses.join(' AND ')} ORDER BY id DESC LIMIT $${params.length}`,
-                params,
-            );
-            values.push(...rows.map((row) => parseJson<EntryRecord>(row.record)));
-            if (values.length > limit || conversation.parent === undefined) break;
-            upper =
-                upper === undefined
-                    ? conversation.parent.at
-                    : Math.min(upper, conversation.parent.at);
-            if (query.minEntryId !== undefined && upper < query.minEntryId) break;
-            conversation = await this.#readConversation(
-                this.#sql,
-                conversation.parent.conversationId,
-            );
-        }
-        return page(values, limit, 'descending');
-    }
-
-    async #readEntriesAscending(
-        query: EntryQuery,
-        limit: number,
-        after: number | undefined,
-    ): Promise<Page<EntryRecord, Cursor>> {
-        const segments: { conversationId: ConversationId; upper: number | undefined }[] = [];
-        let conversation = await this.#readConversation(this.#sql, query.conversationId);
-        if (!conversation) {
-            throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
-        }
-
-        let upper: number | undefined = query.maxEntryId;
-        while (conversation) {
-            segments.push({ conversationId: conversation.id, upper });
-            if (conversation.parent === undefined) break;
-            upper =
-                upper === undefined
-                    ? conversation.parent.at
-                    : Math.min(upper, conversation.parent.at);
-            if (query.minEntryId !== undefined && upper < query.minEntryId) break;
-            conversation = await this.#readConversation(
-                this.#sql,
-                conversation.parent.conversationId,
-            );
-        }
-
+        const ascending = order === 'ascending';
         let lower: number | undefined = query.minEntryId;
-        if (after !== undefined) lower = Math.max(lower ?? after + 1, after + 1);
+        let upper: number | undefined = query.maxEntryId;
+        if (after !== undefined) {
+            if (ascending) lower = Math.max(lower ?? after + 1, after + 1);
+            else upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, after - 1);
+        }
+
         const values: EntryRecord[] = [];
-        for (const segment of segments.reverse()) {
-            const params: Param[] = [segment.conversationId];
+        const readSegment = async (conversationId: ConversationId, maxId: number | undefined) => {
+            const params: Param[] = [conversationId];
             const clauses = ['conversation_id = $1'];
             if (lower !== undefined) {
                 params.push(lower);
                 clauses.push(`id >= $${params.length}`);
             }
-            if (segment.upper !== undefined) {
-                params.push(segment.upper);
+            if (maxId !== undefined) {
+                params.push(maxId);
                 clauses.push(`id <= $${params.length}`);
             }
             params.push(limit + 1 - values.length);
+            const direction = ascending ? 'ASC' : 'DESC';
             const rows = await this.#sql.unsafe<{ record: string }[]>(
-                `SELECT record FROM ${this.#tables.entries} WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT $${params.length}`,
+                `SELECT record FROM pi_entries WHERE ${clauses.join(' AND ')} ORDER BY id ${direction} LIMIT $${params.length}`,
                 params,
             );
             values.push(...rows.map((row) => parseJson<EntryRecord>(row.record)));
+        };
+
+        // Descending scans can stop early; ascending scans need the oldest ancestor first.
+        const segments: { conversationId: ConversationId; upper: number | undefined }[] = [];
+        while (conversation) {
+            if (ascending) segments.push({ conversationId: conversation.id, upper });
+            else await readSegment(conversation.id, upper);
+            if (values.length > limit || conversation.parent === undefined) break;
+            upper = Math.min(upper ?? conversation.parent.at, conversation.parent.at);
+            if (query.minEntryId !== undefined && upper < query.minEntryId) break;
+            conversation = await this.#readRecord(
+                'pi_conversations',
+                conversation.parent.conversationId,
+            );
+        }
+        for (const segment of segments.reverse()) {
+            await readSegment(segment.conversationId, segment.upper);
             if (values.length > limit) break;
         }
-
-        return page(values, limit, 'ascending');
+        return page(values, limit, order);
     }
 
     async #materializeDocument(
@@ -1371,41 +1224,70 @@ export class PostgresStorage implements Storage {
         id: DocumentId,
         at: DocumentPoint,
     ): Promise<StoredDocument | undefined> {
-        const [row] = await tx.unsafe<{ record: string }[]>(
-            `SELECT record FROM ${this.#tables.documents} WHERE id = $1`,
-            [id],
+        const upper = at === 'current' ? Number.MAX_SAFE_INTEGER : at;
+        const rows = await tx.unsafe<
+            {
+                record: string;
+                base_seq: string | null;
+                base_version: number | null;
+                base_content: string | null;
+                rev_kind: string | null;
+                rev_version: number | null;
+                rev_content: string | null;
+            }[]
+        >(
+            `WITH doc AS (
+                SELECT record FROM pi_documents WHERE id = $1
+            ),
+            base AS (
+                SELECT seq, version, content FROM pi_document_revisions
+                WHERE document_id = $1 AND kind = 'base' AND seq <= $2
+                ORDER BY seq DESC LIMIT 1
+            )
+            SELECT
+                doc.record,
+                base.seq AS base_seq,
+                base.version AS base_version,
+                base.content AS base_content,
+                rev.kind AS rev_kind,
+                rev.version AS rev_version,
+                rev.content AS rev_content
+            FROM doc
+            LEFT JOIN base ON true
+            LEFT JOIN pi_document_revisions rev
+                ON rev.document_id = $1 AND rev.seq > base.seq AND rev.seq <= $2
+            ORDER BY rev.seq ASC`,
+            [id, upper],
         );
-        if (!row) return undefined;
-        const record = parseJson<DocumentRecord>(row.record);
+        const first = rows[0];
+        if (!first) return undefined;
+
+        const record = parseJson<DocumentRecord>(first.record);
         if (at !== 'current' && isCurrentOnly(record)) {
             throw new StorageRequestError(`Document ${id} does not retain historical content`);
         }
         if (!isAliveAt(record, at)) return undefined;
-        const upper = at === 'current' ? Number.MAX_SAFE_INTEGER : at;
-        const [base] = await tx.unsafe<
-            { seq: string; kind: string; version: number; content: string }[]
-        >(
-            `SELECT seq, kind, version, content FROM ${this.#tables.documentRevisions}
-            WHERE document_id = $1 AND kind = 'base' AND seq <= $2 ORDER BY seq DESC LIMIT 1`,
-            [id, upper],
-        );
-        if (!base) throw new Error(`Document ${id} is missing a required base`);
-        let value = parseJson<JsonObject>(base.content);
-        const tail = await tx.unsafe<
-            { seq: string; kind: string; version: number; content: string }[]
-        >(
-            `SELECT seq, kind, version, content FROM ${this.#tables.documentRevisions}
-            WHERE document_id = $1 AND seq > $2 AND seq <= $3 ORDER BY seq ASC`,
-            [id, Number(base.seq), upper],
-        );
-        for (const revision of tail) {
-            if (revision.kind !== 'delta' || revision.version !== base.version) {
+        if (first.base_seq === null || first.base_version === null || first.base_content === null) {
+            throw new Error(`Document ${id} is missing a required base`);
+        }
+
+        let value = parseJson<JsonObject>(first.base_content);
+        let deltasSinceBase = 0;
+        for (const revision of rows) {
+            if (revision.rev_kind === null) continue;
+            if (
+                revision.rev_kind !== 'delta' ||
+                revision.rev_version !== first.base_version ||
+                revision.rev_content === null
+            ) {
                 throw new Error(`Document ${id} crosses a stored version boundary without a base`);
             }
             // SAFETY: apply() preserves the JSON object root shape of durable documents.
-            value = apply(value, parseJson<Op[]>(revision.content)) as JsonObject;
+            value = apply(value, parseJson<Op[]>(revision.rev_content)) as JsonObject;
+            deltasSinceBase++;
         }
-        return { record, version: base.version, value, deltasSinceBase: tail.length };
+
+        return { record, version: first.base_version, value, deltasSinceBase };
     }
 
     async #checkBatch(
@@ -1425,7 +1307,7 @@ export class PostgresStorage implements Storage {
             return { actions };
         }
 
-        await pending.flush(tx, this.#tables);
+        await pending.flush(tx);
         let dbFailed = false;
         const watched: Queryable = {
             async unsafe<Row extends object[]>(query: string, params?: Param[]): Promise<Row> {
@@ -1491,40 +1373,40 @@ export class PostgresStorage implements Storage {
     }
 
     #assertOpen() {
-        if (this.#closed) throw new Error('PostgresStorage is closed');
+        if (this.#closing) throw new Error('PostgresStorage is closed');
     }
 }
 
-async function ensureSchema(sql: Sql, tables: TableNames) {
+async function ensureSchema(sql: Sql) {
     const statements = [
-        `CREATE TABLE IF NOT EXISTS ${tables.metadata} (
+        `CREATE TABLE IF NOT EXISTS pi_metadata (
             singleton integer PRIMARY KEY NOT NULL CHECK (singleton = 1),
             next_id bigint NOT NULL,
             next_seq bigint NOT NULL
         )`,
-        `INSERT INTO ${tables.metadata} (singleton, next_id, next_seq) VALUES (1, 2, 1) ON CONFLICT (singleton) DO NOTHING`,
-        `CREATE TABLE IF NOT EXISTS ${tables.recordIds} (
+        `INSERT INTO pi_metadata (singleton, next_id, next_seq) VALUES (1, 2, 1) ON CONFLICT (singleton) DO NOTHING`,
+        `CREATE TABLE IF NOT EXISTS pi_record_ids (
             id bigint PRIMARY KEY NOT NULL,
             record_type text NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))
         )`,
-        `CREATE TABLE IF NOT EXISTS ${tables.conversations} (
+        `CREATE TABLE IF NOT EXISTS pi_conversations (
             id bigint PRIMARY KEY NOT NULL,
             owner_conversation_id bigint,
             owner_task_id bigint,
             record text NOT NULL
         )`,
-        `CREATE INDEX IF NOT EXISTS ${tables.conversations}_by_owner_conversation ON ${tables.conversations} (owner_conversation_id, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.conversations}_by_owner_task ON ${tables.conversations} (owner_task_id, id)`,
-        `CREATE TABLE IF NOT EXISTS ${tables.entries} (
+        `CREATE INDEX IF NOT EXISTS pi_conversations_by_owner_conversation ON pi_conversations (owner_conversation_id, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_conversations_by_owner_task ON pi_conversations (owner_task_id, id)`,
+        `CREATE TABLE IF NOT EXISTS pi_entries (
             id bigint PRIMARY KEY NOT NULL,
             conversation_id bigint NOT NULL,
             head bigint,
             commit_seq bigint NOT NULL,
             record text NOT NULL
         )`,
-        `CREATE INDEX IF NOT EXISTS ${tables.entries}_by_conversation ON ${tables.entries} (conversation_id, id DESC)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.entries}_heads_by_conversation ON ${tables.entries} (conversation_id, id DESC) WHERE head IS NOT NULL`,
-        `CREATE TABLE IF NOT EXISTS ${tables.tasks} (
+        `CREATE INDEX IF NOT EXISTS pi_entries_by_conversation ON pi_entries (conversation_id, id DESC)`,
+        `CREATE INDEX IF NOT EXISTS pi_entry_heads_by_conversation ON pi_entries (conversation_id, id DESC) WHERE head IS NOT NULL`,
+        `CREATE TABLE IF NOT EXISTS pi_tasks (
             id bigint PRIMARY KEY NOT NULL,
             conversation_id bigint NOT NULL,
             kind text NOT NULL,
@@ -1533,22 +1415,22 @@ async function ensureSchema(sql: Sql, tables: TableNames) {
             background boolean NOT NULL,
             record text NOT NULL
         )`,
-        `CREATE INDEX IF NOT EXISTS ${tables.tasks}_by_status ON ${tables.tasks} (status, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.tasks}_by_conversation ON ${tables.tasks} (conversation_id, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.tasks}_by_kind ON ${tables.tasks} (kind, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.tasks}_by_abort_requested ON ${tables.tasks} (abort_requested, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.tasks}_by_background ON ${tables.tasks} (background, id)`,
-        `CREATE TABLE IF NOT EXISTS ${tables.submissions} (
+        `CREATE INDEX IF NOT EXISTS pi_tasks_by_status ON pi_tasks (status, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_tasks_by_conversation ON pi_tasks (conversation_id, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_tasks_by_kind ON pi_tasks (kind, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_tasks_by_abort_requested ON pi_tasks (abort_requested, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_tasks_by_background ON pi_tasks (background, id)`,
+        `CREATE TABLE IF NOT EXISTS pi_submissions (
             id bigint PRIMARY KEY NOT NULL,
             conversation_id bigint NOT NULL,
             request_id text,
             status text NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')),
             record text NOT NULL
         )`,
-        `CREATE INDEX IF NOT EXISTS ${tables.submissions}_by_request ON ${tables.submissions} (conversation_id, request_id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.submissions}_by_conversation ON ${tables.submissions} (conversation_id, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.submissions}_by_status ON ${tables.submissions} (status, id)`,
-        `CREATE TABLE IF NOT EXISTS ${tables.documents} (
+        `CREATE INDEX IF NOT EXISTS pi_submissions_by_request ON pi_submissions (conversation_id, request_id)`,
+        `CREATE INDEX IF NOT EXISTS pi_submissions_by_conversation ON pi_submissions (conversation_id, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_submissions_by_status ON pi_submissions (status, id)`,
+        `CREATE TABLE IF NOT EXISTS pi_documents (
             id bigint PRIMARY KEY NOT NULL,
             kind text NOT NULL,
             family boolean NOT NULL,
@@ -1559,10 +1441,10 @@ async function ensureSchema(sql: Sql, tables: TableNames) {
             retired_at bigint,
             record text NOT NULL
         )`,
-        `CREATE INDEX IF NOT EXISTS ${tables.documents}_by_address ON ${tables.documents} (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.documents}_by_scope ON ${tables.documents} (scope_kind, owner_id, id)`,
-        `CREATE INDEX IF NOT EXISTS ${tables.documents}_by_scope_kind ON ${tables.documents} (scope_kind, owner_id, kind, id)`,
-        `CREATE TABLE IF NOT EXISTS ${tables.documentRevisions} (
+        `CREATE INDEX IF NOT EXISTS pi_documents_by_address ON pi_documents (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at)`,
+        `CREATE INDEX IF NOT EXISTS pi_documents_by_scope ON pi_documents (scope_kind, owner_id, id)`,
+        `CREATE INDEX IF NOT EXISTS pi_documents_by_scope_kind ON pi_documents (scope_kind, owner_id, kind, id)`,
+        `CREATE TABLE IF NOT EXISTS pi_document_revisions (
             document_id bigint NOT NULL,
             seq bigint NOT NULL,
             kind text NOT NULL CHECK (kind IN ('base', 'delta')),
@@ -1570,7 +1452,7 @@ async function ensureSchema(sql: Sql, tables: TableNames) {
             content text NOT NULL,
             PRIMARY KEY (document_id, seq)
         )`,
-        `CREATE INDEX IF NOT EXISTS ${tables.documentRevisions}_by_kind ON ${tables.documentRevisions} (document_id, kind, seq DESC)`,
+        `CREATE INDEX IF NOT EXISTS pi_document_revisions_by_kind ON pi_document_revisions (document_id, kind, seq DESC)`,
     ];
 
     await sql.begin(async (tx) => {
@@ -1578,4 +1460,19 @@ async function ensureSchema(sql: Sql, tables: TableNames) {
             await tx.unsafe(statement);
         }
     });
+}
+
+async function ensureRetentionSchema(sql: Sql) {
+    await sql.unsafe(
+        `ALTER TABLE pi_tasks ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()`,
+    );
+    await sql.unsafe(
+        `ALTER TABLE pi_submissions ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()`,
+    );
+    await sql.unsafe(
+        `CREATE INDEX IF NOT EXISTS pi_tasks_active_idx ON pi_tasks (conversation_id, id) WHERE status <> 'terminal'`,
+    );
+    await sql.unsafe(
+        `CREATE INDEX IF NOT EXISTS pi_tasks_abort_pending_idx ON pi_tasks (id) WHERE abort_requested AND status <> 'terminal'`,
+    );
 }

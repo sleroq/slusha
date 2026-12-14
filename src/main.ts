@@ -1,5 +1,6 @@
 import { resolve, sep } from 'node:path';
 import { Api } from 'grammy';
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { createAgentSessions, PostgresStorage } from './agent';
 import { createOpenCodeCatalog } from './agent/models';
@@ -248,6 +249,16 @@ const server = Bun.serve({
 });
 
 await ingestion.start();
+const dayMs = 24 * 60 * 60 * 1000;
+let retaining: Promise<void> | undefined;
+const retentionTimer = setInterval(() => {
+    retaining ??= storage
+        .retain(new Date(Date.now() - 30 * dayMs), BACKGROUND_CONTEXT)
+        .catch((error) => console.error('Durable storage retention failed:', error))
+        .finally(() => {
+            retaining = undefined;
+        });
+}, dayMs);
 const stopBackups = scheduleBackups({
     databaseUrl,
     backupDir: resolve(process.env.BACKUP_DIR ?? './backups'),
@@ -258,6 +269,8 @@ async function stop() {
     if (stopping) return;
     stopping = true;
     await server.stop();
+    clearInterval(retentionTimer);
+    await retaining;
     await stopBackups();
     const stopped = ingestion.stop();
     await sandbox.close();
