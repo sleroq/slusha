@@ -81,6 +81,26 @@ test('exports the durable and model span tree on shutdown without exposing messa
             BACKGROUND_CONTEXT,
         );
         expect((await submission.wait(BACKGROUND_CONTEXT)).status).toBe('done');
+        await root.waitForIdle(BACKGROUND_CONTEXT);
+
+        const other = await harness.createConversation(
+            {
+                ownership: { kind: 'ownerless' },
+                agent: { model: { provider: 'test', modelId: 'model' } },
+            },
+            BACKGROUND_CONTEXT,
+        );
+        faux.setResponses([
+            fauxAssistantMessage('private response'),
+            fauxAssistantMessage('private response'),
+        ]);
+        for (const conversation of [root, other]) {
+            const next = await conversation.submit(
+                { type: 'input', content: 'private prompt' },
+                BACKGROUND_CONTEXT,
+            );
+            expect((await next.wait(BACKGROUND_CONTEXT)).status).toBe('done');
+        }
         await harness.waitForIdle(BACKGROUND_CONTEXT);
     } finally {
         await harness.close(BACKGROUND_CONTEXT);
@@ -110,13 +130,28 @@ test('exports the durable and model span tree on shutdown without exposing messa
         2,
     );
     expect(host.events.map((event: any) => event.name)).toEqual(['host.ready']);
-    const submit = spans.find((span: any) => span.name === 'pi.durable.submit');
-    expect(submit).toBeDefined();
-    const run = spans.filter((span: any) => span.traceId === submit.traceId);
-    expect(run.filter((span: any) => !span.parentSpanId)).toEqual([submit]);
-    const phases = spans.filter((span: any) => span.name === 'pi.durable.phase');
+    const submits = spans.filter((span: any) => span.name === 'pi.durable.submit');
+    expect(submits).toHaveLength(3);
+    expect(new Set(submits.map((span: any) => span.traceId)).size).toBe(3);
+    function sessionId(span: typeof host) {
+        return span.attributes.find((item: any) => item.key === 'session.id')?.value.stringValue;
+    }
+    expect(sessionId(host)).toBeUndefined();
+    expect(sessionId(child)).toBeUndefined();
+    const [first, second, other] = submits;
+    expect(sessionId(first)).toEqual(expect.any(String));
+    expect(sessionId(second)).toBe(sessionId(first));
+    expect(sessionId(other)).toEqual(expect.any(String));
+    expect(sessionId(other)).not.toBe(sessionId(first));
+    for (const submit of submits) {
+        const trace = spans.filter((span: any) => span.traceId === submit.traceId);
+        expect(trace.filter((span: any) => !span.parentSpanId)).toEqual([submit]);
+        expect(trace.some((span: any) => span.name === 'pi.ai.request')).toBe(true);
+        expect(trace.every((span: any) => sessionId(span) === sessionId(submit))).toBe(true);
+    }
+    const run = spans.filter((span: any) => span.traceId === first.traceId);
+    const phases = run.filter((span: any) => span.name === 'pi.durable.phase');
     expect(phases.length).toBeGreaterThan(1);
-    expect(phases.every((span: any) => span.traceId === submit.traceId)).toBe(true);
     expect(
         phases.some((span: any) => JSON.parse(attribute(span, 'output') ?? '{}').tool === 'lookup'),
     ).toBe(true);

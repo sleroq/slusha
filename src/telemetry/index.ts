@@ -17,6 +17,7 @@ import type {
     SpanLink,
     SpanOptions,
     SpanStatus,
+    TelemetryCarrier,
     TelemetryContext,
     TelemetryPropagation,
     TelemetrySpan,
@@ -59,7 +60,11 @@ function langfusePreview(name: string, attributes: Attributes, status: 'ok' | 'e
         const toolCallId = attributes['tool.call_id'];
         const delivered = attributes['slusha.telegram.delivered'];
         const toolName = attributes['tool.name'];
-        if ((toolName === 'send_reply' || toolName === 'send_dm') && toolCallId && delivered) {
+        if (
+            (toolName === 'send_reply' || toolName === 'send_dm' || toolName === 'send_sticker') &&
+            toolCallId &&
+            delivered
+        ) {
             return {
                 'langfuse.observation.type': 'tool',
                 'langfuse.observation.output': JSON.stringify({
@@ -122,10 +127,14 @@ function linkFor(link: SpanLink): Link | undefined {
     };
 }
 
+const groupTitleAttribute = 'slusha.telegram.group_title';
+
 class OtelContext implements TelemetryContext {
     constructor(
         protected tracer: Tracer,
         readonly parent?: Span,
+        private readonly sessionId?: string,
+        private readonly groupTitle?: string,
     ) {}
 
     get propagation(): TelemetryPropagation {
@@ -136,15 +145,18 @@ class OtelContext implements TelemetryContext {
         if (!(context instanceof OtelContext)) return undefined;
         const span = context.parent?.spanContext();
         if (!span) return undefined;
-        return {
+        const carrier: TelemetryCarrier = {
             traceId: span.traceId,
             spanId: span.spanId,
             traceFlags: String(span.traceFlags),
         };
+        if (context.sessionId !== undefined) carrier.sessionId = context.sessionId;
+        if (context.groupTitle !== undefined) carrier.groupTitle = context.groupTitle;
+        return carrier;
     }
 
     extract(carrier: Parameters<TelemetryPropagation['extract']>[0]): TelemetryContext {
-        const { traceId, spanId, traceFlags } = carrier ?? {};
+        const { traceId, spanId, traceFlags, sessionId, groupTitle } = carrier ?? {};
         if (!traceId || !spanId) return new OtelContext(this.tracer);
         const parent = {
             traceId,
@@ -152,10 +164,8 @@ class OtelContext implements TelemetryContext {
             traceFlags: Number(traceFlags) & TraceFlags.SAMPLED,
             isRemote: true,
         };
-        return new OtelContext(
-            this.tracer,
-            trace.isSpanContextValid(parent) ? trace.wrapSpanContext(parent) : undefined,
-        );
+        if (!trace.isSpanContextValid(parent)) return new OtelContext(this.tracer);
+        return new OtelContext(this.tracer, trace.wrapSpanContext(parent), sessionId, groupTitle);
     }
 
     startSpan<T>(
@@ -169,9 +179,27 @@ class OtelContext implements TelemetryContext {
         });
         let parent = ROOT_CONTEXT;
         if (this.parent) parent = trace.setSpan(parent, this.parent);
-        const attributes = attributesFor(options.attributes);
+
+        const { [groupTitleAttribute]: title, ...attributes } = attributesFor(options.attributes);
+        // A durable conversation identifies a chat/topic across turns, without exporting Telegram IDs.
+        const conversationId = attributes['conversation.id'];
+        const sessionId =
+            this.sessionId ??
+            (typeof conversationId === 'number' ? `conversation-${conversationId}` : undefined);
+        const groupTitle = this.groupTitle ?? (typeof title === 'string' ? title : undefined);
+        if (sessionId !== undefined) attributes['session.id'] = sessionId;
+        if (groupTitle !== undefined) attributes['langfuse.trace.tags'] = [groupTitle];
+
         const native = this.tracer.startSpan(options.name, { attributes, links }, parent);
-        const span = new OtelSpan(this.tracer, native, options.name, attributes);
+        const span = new OtelSpan(
+            this.tracer,
+            native,
+            options.name,
+            attributes,
+            sessionId,
+            groupTitle,
+        );
+
         try {
             return Promise.resolve(callback(span)).then(
                 (value) => {
@@ -197,15 +225,17 @@ class OtelContext implements TelemetryContext {
 class OtelSpan extends OtelContext implements TelemetrySpan {
     private settled = false;
     private status?: SpanStatus;
-    private finishRequest?: () => void;
+    private finishRequests: (() => void)[] = [];
 
     constructor(
         tracer: Tracer,
         readonly native: Span,
         private readonly name: string,
         private readonly attributes: Attributes,
+        sessionId?: string,
+        groupTitle?: string,
     ) {
-        super(tracer, native);
+        super(tracer, native, sessionId, groupTitle);
     }
 
     addLink(link: SpanLink): void {
@@ -220,7 +250,6 @@ class OtelSpan extends OtelContext implements TelemetrySpan {
         if (this.settled) return;
         const values = attributesFor(attributes);
         Object.assign(this.attributes, values);
-        this.native.setAttributes(values);
     }
     setStatus(status: SpanStatus): void {
         if (!this.settled) this.status = status;
@@ -235,21 +264,27 @@ class OtelSpan extends OtelContext implements TelemetrySpan {
         // Pi closes the provider span before the phase's afterResponse hook sees the result.
         // Preserve the request end time, but wait for the phase's message attributes to export it.
         const endTime = performance.timeOrigin + performance.now();
-        this.finishRequest = () => {
+        this.finishRequests.push(() => {
             const output = this.attributes['langfuse.observation.output'];
             child.setAttributes({
                 'langfuse.observation.input': input,
                 'langfuse.observation.output': typeof output === 'string' ? output : '[]',
             });
             child.finish(status, endTime);
-        };
+        });
     }
 
     finish(fallback: 'ok' | 'error', endTime?: number): void {
-        this.finishRequest?.();
-        this.finishRequest = undefined;
+        for (const complete of this.finishRequests) complete();
+        if (this.finishRequests.length) {
+            // Keep the transcript on the generation only, not its parent phase as well.
+            delete this.attributes['langfuse.observation.input'];
+            delete this.attributes['langfuse.observation.output'];
+            this.finishRequests.length = 0;
+        }
         this.settled = true;
         const status = this.status?.status ?? fallback;
+        this.native.setAttributes(this.attributes);
         this.native.setAttributes(langfusePreview(this.name, this.attributes, status));
         if (this.name === 'pi.durable.phase' && this.attributes['tool.name'] === CODEMODE_TOOL_NAME)
             this.native.updateName(CODEMODE_TOOL_NAME);
@@ -271,6 +306,64 @@ type Telemetry = {
     shutdown(): Promise<void>;
 };
 
+const suppressedCarrier = Object.freeze({ suppressed: '1' });
+
+const suppressedPropagation: TelemetryPropagation = {
+    inject: () => ({ ...suppressedCarrier }),
+    extract: () => suppressedSpan,
+};
+
+export const suppressedSpan: TelemetrySpan = {
+    propagation: suppressedPropagation,
+    startSpan: (_options, callback) => Promise.resolve(callback(suppressedSpan)),
+    addLink() {},
+    addEvent() {},
+    setAttributes() {},
+    setStatus() {},
+};
+
+export function conversationTelemetry(
+    inner: TelemetryContext,
+    {
+        shouldSuppress,
+        groupTitle,
+    }: {
+        shouldSuppress: (conversationId: number) => boolean;
+        groupTitle?: (conversationId: number) => Promise<string | undefined>;
+    },
+): TelemetryContext {
+    const propagation: TelemetryPropagation = {
+        inject(context) {
+            if (context === suppressedSpan) return { ...suppressedCarrier };
+            return inner.propagation?.inject(context);
+        },
+        extract(carrier) {
+            if (carrier?.suppressed === '1') return suppressedSpan;
+            return inner.propagation?.extract(carrier) ?? inner;
+        },
+    };
+
+    return {
+        metrics: inner.metrics,
+        propagation,
+        async startSpan(options, callback) {
+            const conversationId = options.attributes?.['conversation.id'];
+            if (typeof conversationId !== 'number') return inner.startSpan(options, callback);
+            if (shouldSuppress(conversationId)) return suppressedSpan.startSpan(options, callback);
+            // A failed label lookup must not stop the conversation from running.
+            const title = await groupTitle?.(conversationId).catch(() => undefined);
+            if (!title) return inner.startSpan(options, callback);
+            return inner.startSpan(
+                {
+                    ...options,
+                    attributes: { ...options.attributes, [groupTitleAttribute]: title },
+                },
+                callback,
+            );
+        },
+    };
+}
+
 export function startTelemetry(env: TelemetryEnv): Telemetry {
     const {
         LANGFUSE_PUBLIC_KEY: publicKey,
@@ -283,7 +376,7 @@ export function startTelemetry(env: TelemetryEnv): Telemetry {
         secretKey,
         baseUrl,
         shouldExportSpan: () => true,
-        mediaUploadEnabled: false,
+        mediaUploadEnabled: true,
     });
     const provider = new BasicTracerProvider({ spanProcessors: [processor] });
     return {
