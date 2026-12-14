@@ -5,7 +5,7 @@ import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { createDb, type Db } from '../db/client';
-import { workspaces } from '../db/schema';
+import { chats, workspaces } from '../db/schema';
 import { createSandbox } from './index';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -34,7 +34,7 @@ async function withSchema(run: (db: Db) => Promise<void>) {
 async function readStoredEntries(
     db: Db,
     chatId: number,
-): Promise<{ type: string; content?: string }[]> {
+): Promise<{ path: string; type: string; content?: string }[]> {
     const [row] = await db
         .select({ snapshot: workspaces.snapshot })
         .from(workspaces)
@@ -63,7 +63,6 @@ test.skipIf(!databaseUrl)(
             }
 
             try {
-                await sandbox.recover();
                 expect(
                     await execute(
                         "printf 'one\\ntwo\\n' > file; cat file | grep two; echo error >&2; exit 7",
@@ -212,6 +211,90 @@ test.skipIf(!databaseUrl)(
             } finally {
                 await first.close();
                 await second.close();
+            }
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'generated members report is lazy, read-only, scoped and not persisted',
+    async () => {
+        await withSchema(async (db) => {
+            await db.insert(chats).values([
+                { id: 11, type: 'group', info: {} },
+                { id: 12, type: 'supergroup', info: {} },
+                { id: 13, type: 'private', info: {} },
+            ]);
+
+            const calls: number[] = [];
+            const sandbox = createSandbox({
+                db,
+                readMembersReport: async (id) => {
+                    calls.push(id);
+                    return `members ${id} call ${calls.length}\n`;
+                },
+            });
+            function execute(chatId: number, command: string) {
+                return sandbox.execute({ chatId, command });
+            }
+
+            try {
+                expect((await execute(11, 'ls /group; echo saved > /saved')).stdout).toContain(
+                    'members-generated.md',
+                );
+                expect(calls).toEqual([]);
+                expect(
+                    (
+                        await execute(
+                            11,
+                            'cat /group/members-generated.md /group/members-generated.md',
+                        )
+                    ).stdout,
+                ).toBe('members 11 call 1\nmembers 11 call 1\n');
+                expect(calls).toEqual([11]);
+
+                for (const command of [
+                    'echo x > /group/members-generated.md',
+                    'echo x >> /group/members-generated.md',
+                    'rm /group/members-generated.md',
+                    'mv /group/members-generated.md /group/other',
+                    'mv /group/members-generated.md /moved',
+                    'chmod 777 /group/members-generated.md',
+                    'echo x > /group/new',
+                    'rm -r /group',
+                ])
+                    expect((await execute(11, command)).exitCode).not.toBe(0);
+                expect((await execute(11, 'cat /group/members-generated.md')).stdout).toMatch(
+                    /^members 11 call \d+\n$/,
+                );
+                expect((await execute(11, 'test -e /moved')).exitCode).not.toBe(0);
+                const entries = await readStoredEntries(db, 11);
+                expect(
+                    entries.some(
+                        (entry) => entry.path.startsWith('/group') || entry.path === '/moved',
+                    ),
+                ).toBe(false);
+
+                expect((await execute(12, 'cat /group/members-generated.md')).stdout).toContain(
+                    'members 12',
+                );
+                expect((await execute(13, 'test -e /group')).exitCode).not.toBe(0);
+                expect((await execute(14, 'test -e /group')).exitCode).not.toBe(0);
+
+                const unconfigured = createSandbox({ db });
+                try {
+                    expect(
+                        (await unconfigured.execute({ chatId: 11, command: 'test -e /group' }))
+                            .exitCode,
+                    ).not.toBe(0);
+                    expect(
+                        (await unconfigured.execute({ chatId: 11, command: 'cat /saved' })).stdout,
+                    ).toBe('saved\n');
+                } finally {
+                    await unconfigured.close();
+                }
+            } finally {
+                await sandbox.close();
             }
         });
     },

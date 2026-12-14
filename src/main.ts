@@ -10,6 +10,7 @@ import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
 import { createAgentActions, createConversationHandler } from './bot/conversation';
 import { reminderSource } from './bot/events';
+import { readMemberActivity } from './bot/member-activity';
 import { pendingRuns, resumeRequest, startRecovery } from './bot/recovery';
 import { createCharacters } from './characters';
 import { createNameGenerator } from './characters/generation';
@@ -46,8 +47,10 @@ const databaseUrl = required('DATABASE_URL');
 const { db, sql, close: closeDb } = createDb(databaseUrl);
 await migrateDb(db);
 const sandboxEnabled = process.env.SANDBOX_ENABLED !== 'false';
-const sandbox = createSandbox({ db });
-if (sandboxEnabled) await sandbox.recover();
+const sandbox = createSandbox({
+    db,
+    readMembersReport: (chatId) => readMemberActivity(db, chatId),
+});
 
 const telegramApiRoot = process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org';
 const api = createTelegramApi(botToken, telegramApiRoot);
