@@ -91,10 +91,6 @@ const remoteModelSchema = z.object({
     recommended_api: z.string().optional(),
 });
 
-const modelsListSchema = z.object({
-    data: z.array(remoteModelSchema),
-});
-
 type RemoteModel = z.infer<typeof remoteModelSchema>;
 
 const liveReasoningLevels = new WeakMap<Model<Api>, ModelThinkingLevel[]>();
@@ -159,7 +155,7 @@ function resolveRemoteApi(entry: RemoteModel): { api: Api; baseUrl: string } | u
     if (
         preferred === 'generate-content' ||
         preferred === 'interactions' ||
-        'generate-content' in apis
+        (!preferred && 'generate-content' in apis)
     ) {
         return {
             api: 'google-generative-ai',
@@ -168,7 +164,7 @@ function resolveRemoteApi(entry: RemoteModel): { api: Api; baseUrl: string } | u
                 'https://opencode.ai/inference/go/google/v1beta',
         };
     }
-    if (preferred === 'chat-completions' || 'chat-completions' in apis) {
+    if (preferred === 'chat-completions' || (!preferred && 'chat-completions' in apis)) {
         return {
             api: 'openai-completions',
             baseUrl:
@@ -178,36 +174,34 @@ function resolveRemoteApi(entry: RemoteModel): { api: Api; baseUrl: string } | u
     return undefined;
 }
 
-function toDynamicModel(entry: RemoteModel, images: boolean): Model<Api> | undefined {
-    const target = resolveRemoteApi(entry);
-    if (!target) return undefined;
-    const input: ('text' | 'image')[] = images ? ['text', 'image'] : ['text'];
-    const costInput = entry.cost?.text?.input;
-    const costOutput = entry.cost?.text?.output;
-    const rawCacheWrite = costInput?.cache?.write;
-    const cacheWrite =
-        typeof rawCacheWrite === 'number'
-            ? rawCacheWrite
-            : (Object.values(rawCacheWrite ?? {})[0] ?? 0);
-
-    return {
+function catalogModel(
+    entry: RemoteModel,
+    images: boolean,
+    baseline?: Model<Api>,
+): Model<Api> | undefined {
+    const target = baseline ?? resolveRemoteApi(entry);
+    if (!target) return;
+    const { input, output } = entry.cost?.text ?? {};
+    const write = input?.cache?.write;
+    const cacheWrite = typeof write === 'number' ? write : Object.values(write ?? {})[0];
+    const model: Model<Api> = {
         id: entry.id,
-        name: entry.name ?? entry.id,
-        api: target.api,
         provider: 'opencode-go',
-        baseUrl: target.baseUrl,
-        reasoning: entry.capabilities?.reasoning?.supported ?? false,
-        input,
+        reasoning: false,
+        ...target,
+        name: entry.name ?? baseline?.name ?? entry.id,
+        input: images ? ['text', 'image'] : ['text'],
         cost: {
-            input: costInput?.price ?? 0,
-            output: costOutput?.price ?? 0,
-            cacheRead: costInput?.cache?.read ?? 0,
-            cacheWrite,
+            input: input?.price ?? baseline?.cost.input ?? 0,
+            output: output?.price ?? baseline?.cost.output ?? 0,
+            cacheRead: input?.cache?.read ?? baseline?.cost.cacheRead ?? 0,
+            cacheWrite: cacheWrite ?? baseline?.cost.cacheWrite ?? 0,
         },
-        contextWindow:
-            entry.limit?.context && entry.limit.context > 0 ? entry.limit.context : 128_000,
-        maxTokens: entry.limit?.output && entry.limit.output > 0 ? entry.limit.output : 32_768,
+        contextWindow: entry.limit?.context || (baseline?.contextWindow ?? 128_000),
+        maxTokens: entry.limit?.output || (baseline?.maxTokens ?? 32_768),
     };
+    applyReasoning(model, entry.capabilities);
+    return model;
 }
 
 function formatModelLabel(entry: ModelCapabilities): string {
@@ -241,7 +235,7 @@ export function createOpenCodeCatalog({
     const imageModels = new Set<string>(
         staticModels.filter((model) => model.input.includes('image')).map((model) => model.id),
     );
-    const capabilities = new Map<string, ModelCapabilities>(
+    let capabilities = new Map<string, ModelCapabilities>(
         staticModels.map((model) => [
             model.id,
             {
@@ -260,39 +254,29 @@ export function createOpenCodeCatalog({
     models.setProvider(dynamicProvider);
 
     let lastFetchedAt = 0;
+    let lastFailedAt = 0;
+    const failureBackoffMs = Math.min(ttlMs, 30_000);
     let inFlight: Promise<void> | undefined;
 
     function applyRemote(remote: readonly RemoteModel[]) {
         const nextModels: Model<Api>[] = [];
         const nextCapabilities = new Map<string, ModelCapabilities>();
-        const seen = new Set<string>();
 
         for (const entry of remote) {
-            if (seen.has(entry.id)) continue;
+            if (nextCapabilities.has(entry.id)) continue;
             if (entry.type && entry.type !== 'chat') continue;
             if (entry.capabilities?.tools?.supported === false) continue;
 
             const images = hasModality(entry.modalities?.input, 'image');
-            const videos = hasModality(entry.modalities?.input, 'video');
-            const input: ('text' | 'image')[] = images ? ['text', 'image'] : ['text'];
-            const baseline = staticById.get(entry.id);
-            const model = baseline
-                ? {
-                      ...baseline,
-                      name: entry.name ?? baseline.name,
-                      input,
-                  }
-                : toDynamicModel(entry, images);
+            const model = catalogModel(entry, images, staticById.get(entry.id));
             if (!model) continue;
-            applyReasoning(model, entry.capabilities);
 
-            seen.add(entry.id);
             nextModels.push(model);
             nextCapabilities.set(entry.id, {
                 id: entry.id,
                 name: model.name,
                 images,
-                videos,
+                videos: hasModality(entry.modalities?.input, 'video'),
                 trainsOnRequests: entry.go?.training,
                 priceDescription: describeBaseTextPrices(entry.cost),
             });
@@ -302,17 +286,16 @@ export function createOpenCodeCatalog({
 
         currentModels = nextModels;
         imageModels.clear();
-        capabilities.clear();
-        for (const model of nextModels) {
-            if (model.input.includes('image')) imageModels.add(model.id);
-        }
-        for (const [id, info] of nextCapabilities) {
-            capabilities.set(id, info);
+        capabilities = nextCapabilities;
+        for (const info of capabilities.values()) {
+            if (info.images) imageModels.add(info.id);
         }
     }
 
     async function refresh(force = false): Promise<void> {
-        if (!force && lastFetchedAt > 0 && Date.now() - lastFetchedAt < ttlMs) return;
+        const now = Date.now();
+        if (!force && lastFetchedAt > 0 && now - lastFetchedAt < ttlMs) return;
+        if (!force && lastFailedAt > 0 && now - lastFailedAt < failureBackoffMs) return;
         if (inFlight) return inFlight;
 
         inFlight = (async () => {
@@ -324,10 +307,19 @@ export function createOpenCodeCatalog({
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}`);
                 }
-                const parsed = modelsListSchema.parse(await response.json());
-                applyRemote(parsed.data);
+                const payload = z
+                    .object({ data: z.array(z.unknown()) })
+                    .parse(await response.json());
+                const valid: RemoteModel[] = [];
+                for (const item of payload.data) {
+                    const parsed = remoteModelSchema.safeParse(item);
+                    if (parsed.success) valid.push(parsed.data);
+                }
+                applyRemote(valid);
                 lastFetchedAt = Date.now();
+                lastFailedAt = 0;
             } catch (error) {
+                lastFailedAt = Date.now();
                 console.error(
                     'Could not refresh OpenCode Go models:',
                     error instanceof Error ? error.message : String(error),
