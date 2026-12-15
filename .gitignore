@@ -11,3 +11,4 @@ node_modules/
 /.envrc
 /.direnv/
 /test-results/
+/.agents/skills/deploy-uncommitted/
