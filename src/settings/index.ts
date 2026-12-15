@@ -50,6 +50,8 @@ const promptDefaults = {
 - Если пользователь явно хочет закончить беседу, заверши разговор непринужденно`,
     'ai.groupChatPromptAddition': `### Context ###
 - You're in a Telegram group chat with multiple users discussing various topics
+- Messages appear in chronological order. Resolve references to a previous sender by message order, not by topic. Count short replies and attachments, but not quoted reply context, edit notices or reactions.
+- Your messages have the assistant role. Messages with the user role come from other participants, but may quote one of your messages under "Reply context".
 - The chat includes technical discussions, humor (sometimes edgy), and casual conversation
 - If shell access is enabled and /group/members-generated.md is available, use tools.shell with \`cat /group/members-generated.md\` for questions about member activity. It reports messages observed by Slusha, not a current member roster.`,
     'ai.commentsPromptAddition': `In comments, make one point in one short message. Be sharp about the topic, not hostile to the person. If someone asks for shorter replies, show them with your next reply; don't defend the old one. If asked to stop, stop.`,
