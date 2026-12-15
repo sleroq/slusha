@@ -2,32 +2,23 @@ import { resolve, sep } from 'node:path';
 import type { BotCommand, LanguageCode } from 'grammy/types';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
-import { createAgentSessions, PostgresStorage } from './agent';
 import { createOpenCodeCatalog } from './agent/models';
-import type { ReminderActions } from './agent/reminders';
 import { loadBundledSkills } from './agent/skills';
 import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
-import { findBusinessChat, isBusinessChatId } from './bot/business';
-import { createAgentActions, createConversationHandler } from './bot/conversation';
-import { readGroupTitle, reminderSource } from './bot/events';
-import { createMessageInspector } from './bot/media-inspection';
+import { openBotRuntime } from './bot/runtime';
 import { readMemberActivity } from './bot/member-activity';
-import { pendingRuns, resumeVisibleRequest, startRecovery } from './bot/recovery';
 import { createCharacters } from './characters';
 import { createNameGenerator } from './characters/generation';
 import { createDb } from './db/client';
 import { migrateDb } from './db/migrate';
 import { createLinkReader } from './link-reader/client';
 import { createSandbox } from './sandbox';
-import { createSearch } from './search';
 import { createConfigHandler, createSettings } from './settings';
 import { createStickerDescriber, createStickers } from './stickers';
 import { createIngestion } from './telegram/ingestion';
 import { createTelegramApi, pollingApi } from './telegram/api';
-import { createTelegramDelivery } from './telegram/delivery';
 import { createTelegramPreviews } from './telegram/previews';
-import { createTelegramTyping } from './telegram/typing';
 import { startTelemetry } from './telemetry';
 
 function required(name: string) {
@@ -56,7 +47,6 @@ required('OPENCODE_API_KEY');
 const databaseUrl = required('DATABASE_URL');
 const { db, sql, close: closeDb } = createDb(databaseUrl);
 await migrateDb(db);
-const sandboxEnabled = process.env.SANDBOX_ENABLED !== 'false';
 const sandbox = createSandbox({
     db,
     readMembersReport: (chatId) => readMemberActivity(db, chatId),
@@ -153,7 +143,6 @@ const settings = createSettings(db, {
     imageModels: () => [...catalog.imageModels],
     defaultModel,
     defaultStickerDescriptionModel: process.env.DEFAULT_STICKER_DESCRIPTION_MODEL,
-    defaultShellEnabled: sandboxEnabled,
     defaultWhitelistEnabled,
     defaultAllowedChatIds,
 });
@@ -161,13 +150,11 @@ const budgets = createBudgets(db, {
     user: limit('USER_WEEKLY_TOKENS'),
     chat: limit('CHAT_WEEKLY_TOKENS'),
 });
-const groupReplyAgeMs = (limit('GROUP_REPLY_MAX_AGE_SECONDS') ?? 900) * 1000;
-const pending = await pendingRuns(db, groupReplyAgeMs);
+const maxGroupAgeSeconds = limit('GROUP_REPLY_MAX_AGE_SECONDS');
 const characters = createCharacters({
     db,
     generateNames: createNameGenerator({ models, settings, budgets }),
 });
-const delivery = createTelegramDelivery(db, api);
 const previews = createTelegramPreviews({ api, botToken, telegramApiRoot });
 const stickers = createStickers({
     db,
@@ -175,96 +162,32 @@ const stickers = createStickers({
     describe: createStickerDescriber({ models, settings, previews, budgets }),
 });
 await stickers.syncBuiltins();
-const typing = createTelegramTyping(api);
 const readerSocket = process.env.LINK_READER_SOCKET;
 const readPage = readerSocket ? createLinkReader(readerSocket) : undefined;
-const actions = createAgentActions({
-    db,
-    api,
-    delivery,
-    typing,
-    settings,
-    stickers,
-    readPage,
-    creatorId,
-    async shell(key, command) {
-        if (!sandboxEnabled) throw new Error('Sandbox is disabled');
-        let settingsChatId = key.chatId;
-        let settingsUserId = 0;
-        if (isBusinessChatId(key.chatId)) {
-            const business = await findBusinessChat(db, key.chatId);
-            if (!business) throw new Error('Business chat is unavailable');
-            settingsChatId = business.ownerChatId;
-            settingsUserId = business.ownerUserId;
-        }
-        const effective = await settings.resolve(settingsChatId, settingsUserId);
-        if (!effective.shellEnabled) throw new Error('Shell is disabled in this chat');
-        const result = await sandbox.execute({
-            chatId: key.chatId,
-            command,
-            javascriptEnabled: effective.javascriptEnabled,
-        });
-        return `${result.stdout}\n${result.stderr}\nExit code: ${result.exitCode}`;
-    },
-});
-const storage = await PostgresStorage.open(sql);
-// Overdue tasks can wake as soon as sessions open, before the chat handler is ready.
-const reminderHandler = Promise.withResolvers<ReminderActions['fire']>();
-const sessions = await createAgentSessions({
-    storage,
+const { sessions, processUpdate, recovery, storage } = await openBotRuntime({
+    sql,
     models,
-    skills: settings.skills,
-    readAgentFile: (key) => sandbox.readAgentFile(key),
-    availableStickers: (key) => stickers.palette(key.chatId),
-    actions: {
-        ...actions,
-        inspectMessage: createMessageInspector({ db, previews }),
-        search: createSearch(),
-    },
-    reminders: {
-        source: (key) => reminderSource(db, settings, key),
-        fire: async (...args) => (await reminderHandler.promise)(...args),
-    },
+    sandbox,
+    readPage,
     telemetry: tracing.telemetry,
-    readGroupTitle: (chatId) => readGroupTitle(db, chatId),
-    recoverOnStartup: async (key, hasVisibleEvent) => {
-        let settingsChatId = key.chatId;
-        if (isBusinessChatId(key.chatId)) {
-            const business = await findBusinessChat(db, key.chatId);
-            if (!business?.isEnabled || !business.canReply) return undefined;
-            settingsChatId = business.ownerChatId;
-        }
-        if (!(await settings.isChatAllowed(settingsChatId))) return undefined;
-        return resumeVisibleRequest(db, pending, key, hasVisibleEvent);
-    },
-});
-const recovery = startRecovery(sessions, budgets, pending);
-const processUpdate = createConversationHandler({
     db,
     api,
-    delivery,
     previews,
-    typing,
     botId: me.id,
     botUsername: me.username,
     botToken,
     creatorId,
     telegramApiRoot,
     settings,
-    sessions,
     budgets,
     characters,
     stickers,
     imageModels,
     adminIds,
-    groupReplyAgeMs,
-    linkReaderEnabled: readPage !== undefined,
+    groupReplyAgeMs: maxGroupAgeSeconds === undefined ? undefined : maxGroupAgeSeconds * 1000,
     lookupTrace: tracing.lookupTrace,
     webAppUrl: process.env.WEB_APP_URL,
-    resetFiles: (chatId) => sandbox.resetFiles({ chatId }),
-    waitForRecovery: (chatId, topicId) => recovery.waitForChat(chatId, topicId),
 });
-reminderHandler.resolve(processUpdate.processReminder);
 const ingestion = createIngestion({
     db,
     processUpdate,

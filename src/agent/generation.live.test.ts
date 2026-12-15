@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { createAgentSessions, type AgentActions, type AgentKey } from './index';
 
 const enabled = process.env.RUN_LIVE_GENERATION_TESTS === '1' && !!process.env.OPENCODE_API_KEY;
-const modelId = process.env.LIVE_MODEL || 'minimax-m3';
+const modelId = process.env.LIVE_MODEL || 'deepseek-v4.1-flash';
 const judgeId = process.env.LIVE_JUDGE_MODEL || 'minimax-m3';
 const imageModelId = process.env.LIVE_IMAGE_MODEL || 'minimax-m3';
 

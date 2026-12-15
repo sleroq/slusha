@@ -13,16 +13,18 @@ import { Api } from 'grammy';
 import type { ReactionType, Update } from 'grammy/types';
 import postgres from 'postgres';
 import { z } from 'zod';
-import { createAgentSessions, PostgresStorage } from '../agent';
+import type { AgentSessions } from '../agent';
 import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import { createBudgets, type BudgetLimits } from '../bot/budget';
-import { createAgentActions, createConversationHandler } from '../bot/conversation';
+import { openBotRuntime } from '../bot/runtime';
+import { readMemberActivity } from '../bot/member-activity';
+import { flushReply } from '../bot/reply-fixture';
 import { searchHistory } from '../bot/history';
 import { createDb } from '../db/client';
 import { chats, chatStickers, events, optOuts, stickers } from '../db/schema';
 import { createSettings } from '../settings';
 import { createTelegramPreviews } from '../telegram/previews';
-import { createTelegramTyping } from '../telegram/typing';
+import { createSandbox } from '../sandbox';
 import {
     createStickerDescriber,
     createStickers,
@@ -121,7 +123,11 @@ async function stickerAppFixture(builtins: readonly BuiltinSticker[], limits: Bu
     });
     const telegramApiRoot = `http://127.0.0.1:${fileServer.port}`;
 
-    let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
+    const sandbox = createSandbox({
+        db,
+        readMembersReport: (chatId) => readMemberActivity(db, chatId),
+    });
+    let sessions: AgentSessions | undefined;
     let stickerService: ReturnType<typeof createStickers> | undefined;
     try {
         await migrate(db, {
@@ -317,40 +323,25 @@ async function stickerAppFixture(builtins: readonly BuiltinSticker[], limits: Bu
         });
         await stickerService.syncBuiltins();
 
-        const typing = createTelegramTyping(api);
-        const actions = createAgentActions({
+        const runtime = await openBotRuntime({
             db,
-            api,
-            typing,
-            settings,
-            stickers: stickerService,
-            async shell() {
-                return 'ok';
-            },
-        });
-        sessions = await createAgentSessions({
-            storage: await PostgresStorage.open(sql),
+            sql,
             models,
-            actions,
-            availableStickers: (key) => stickerService!.palette(key.chatId),
-        });
-        const processUpdate = createConversationHandler({
-            db,
             api,
-            typing,
+            previews,
+            sandbox,
             botId: 99,
             botUsername: 'slusha_bot',
             botToken: '123:test',
             telegramApiRoot,
             settings,
-            sessions,
             budgets,
-            chatReplyDelayMs: 0,
             stickers: stickerService,
             imageModels: new Set(['vision-desc']),
             adminIds: [42],
-            resetFiles: async () => {},
         });
+        sessions = runtime.sessions;
+        const { processUpdate } = runtime;
 
         return {
             db,
@@ -359,7 +350,10 @@ async function stickerAppFixture(builtins: readonly BuiltinSticker[], limits: Bu
             describe,
             faux: chatFaux,
             stickers: stickerService,
-            processUpdate,
+            async processUpdate(update: Parameters<typeof processUpdate>[0]) {
+                await processUpdate(update);
+                if (update.message) await flushReply(db, processUpdate, update.update_id);
+            },
             sentMessages,
             sentStickers,
             descriptionErrors,
@@ -374,6 +368,7 @@ async function stickerAppFixture(builtins: readonly BuiltinSticker[], limits: Bu
             async close() {
                 await stickerService?.close();
                 await sessions?.close();
+                await sandbox.close();
                 await close();
                 await fileServer.stop(true);
                 await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
@@ -383,6 +378,7 @@ async function stickerAppFixture(builtins: readonly BuiltinSticker[], limits: Bu
     } catch (error) {
         await stickerService?.close().catch(() => {});
         await sessions?.close().catch(() => {});
+        await sandbox.close();
         await close();
         await fileServer.stop(true);
         await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`).catch(() => {});

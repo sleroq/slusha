@@ -12,9 +12,12 @@ import { chats, conversations, events, optOuts, updates } from '../db/schema';
 import { createSettings } from '../settings';
 import { createIngestion } from '../telegram/ingestion';
 import { createTelegramTyping } from '../telegram/typing';
+import { createAgentActions } from './actions';
 import { createBudgets } from './budget';
-import { createAgentActions, createConversationHandler } from './conversation';
+import { createConversationHandler } from './conversation';
 import { pendingRuns, startRecovery, resumeVisibleRequest } from './recovery';
+import { flushReply } from './reply-fixture';
+import { createRuns } from './runs';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -77,7 +80,6 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 .returning();
             await db.insert(conversations).values({
                 ...key,
-                sessionId: 'test',
                 contextEventId: hidden.id,
                 pendingRunEventId: original.id,
             });
@@ -178,7 +180,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 fauxAssistantMessage('done'),
             ]);
             const pending = await pendingRuns(db, 15 * 60_000);
-            const budgets = createBudgets(db, {});
+            const runs = createRuns(db);
             sessions = await createAgentSessions({
                 storage: await PostgresStorage.open(sql),
                 models,
@@ -186,7 +188,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 recoverOnStartup: (scope, hasVisibleEvent) =>
                     resumeVisibleRequest(db, pending, scope, hasVisibleEvent),
             });
-            await startRecovery(sessions, budgets, pending).done;
+            await startRecovery(sessions, runs, pending).done;
             expect(faux.state.callCount).toBe(0);
             expect(sent).toEqual([]);
 
@@ -205,7 +207,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                     recoverOnStartup: (scope, hasVisibleEvent) =>
                         resumeVisibleRequest(db, retryPending, scope, hasVisibleEvent),
                 });
-                await startRecovery(sessions, budgets, retryPending).done;
+                await startRecovery(sessions, runs, retryPending).done;
                 if (secondCrash === 'approved') {
                     expect(faux.state.callCount).toBe(1);
                     expect(sent).toEqual(['sanitized reply']);
@@ -229,15 +231,15 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 botUsername: 'slusha_bot',
                 botToken: 'test',
                 settings,
-                budgets,
-                chatReplyDelayMs: 0,
+                budgets: createBudgets(db, {}),
                 imageModels: new Set(['test']),
                 adminIds: [42],
                 async resetFiles() {},
             };
+            const handler = createConversationHandler(handlerOptions);
             ingestion = createIngestion({
                 db,
-                processUpdate: createConversationHandler(handlerOptions),
+                processUpdate: handler,
                 api: {
                     async getUpdates(_options, signal) {
                         while (!signal?.aborted) await Bun.sleep(10);
@@ -253,6 +255,7 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 if (Date.now() > deadline) throw new Error('Timed out waiting for replay');
                 await Bun.sleep(10);
             }
+            await flushReply(db, handler, update.update_id);
             expect(sent).toEqual(['sanitized reply']);
             expect(faux.state.callCount).toBe(1);
             await ingestion.stop();
@@ -264,9 +267,9 @@ test.skipIf(!databaseUrl).each(['none', 'denied', 'approved'] as const)(
                 models,
                 actions,
             });
-            await createConversationHandler({ ...handlerOptions, sessions })(update, {
-                deferReply: false,
-            });
+            const replayHandler = createConversationHandler({ ...handlerOptions, sessions });
+            await replayHandler(update);
+            await flushReply(db, replayHandler, update.update_id);
             const replay = await sessions.run(key, {
                 eventId: original.id,
                 generation: 0,

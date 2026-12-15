@@ -143,8 +143,7 @@ test.skipIf(!enabled)(
                 TELEGRAM_API_ROOT: `http://127.0.0.1:${fake.port}`,
                 WEB_HOST: '127.0.0.1',
                 WEB_PORT: String(port),
-                SANDBOX_ENABLED: 'false',
-                DEFAULT_MODEL: process.env.LIVE_MODEL || 'minimax-m3',
+                DEFAULT_MODEL: process.env.LIVE_MODEL || 'deepseek-v4.1-flash',
                 LANGFUSE_PUBLIC_KEY: '',
                 LANGFUSE_SECRET_KEY: '',
             };
@@ -158,7 +157,6 @@ test.skipIf(!enabled)(
                     TELEGRAM_API_ROOT: env.TELEGRAM_API_ROOT,
                     WEB_HOST: env.WEB_HOST,
                     WEB_PORT: env.WEB_PORT,
-                    SANDBOX_ENABLED: 'true',
                     DEFAULT_MODEL: env.DEFAULT_MODEL,
                 };
                 await mkdir(dirname(systemdEnvFile), { recursive: true, mode: 0o700 });
@@ -203,8 +201,6 @@ test.skipIf(!enabled)(
                         '-e',
                         'WEB_PORT',
                         '-e',
-                        'SANDBOX_ENABLED',
-                        '-e',
                         'DEFAULT_MODEL',
                         containerImage,
                     ],
@@ -214,7 +210,6 @@ test.skipIf(!enabled)(
                             DOCKER_HOST: dockerEnv.DOCKER_HOST,
                             DOCKER_CONTEXT: '',
                             DOCKER_DEFAULT_PLATFORM: '',
-                            SANDBOX_ENABLED: 'true',
                         },
                         stdout: 'ignore',
                         stderr: 'ignore',
@@ -293,7 +288,11 @@ test.skipIf(!enabled)(
         }
         async function waitForReply(id: number) {
             await waitFor(async () => {
-                const rows = await db!`select status from updates where id = ${id}`;
+                // Intake can finish before the delayed reply worker starts the turn.
+                if (!sent.some((message) => message.reply_parameters?.message_id === id))
+                    return false;
+                const rows = await db!`select status from updates where id = ${id}
+                    and not exists (select 1 from pending_chat_replies where chat_id = ${chatId})`;
                 return rows[0]?.status === 'done';
             }, `update ${id}`);
             const reply = sent.find((message) => message.reply_parameters?.message_id === id);
@@ -374,13 +373,11 @@ test.skipIf(!enabled)(
                 ).status,
             ).toBe(401);
 
-            if (containerImage || systemdService) {
-                enqueue(
-                    102,
-                    'Run the shell command `printf sandbox-proof > proof.txt`, then read proof.txt using the shell and reply with its contents.',
-                );
-                expect(await waitForReply(102)).toContain('sandbox-proof');
-            }
+            enqueue(
+                102,
+                'Run the shell command `printf sandbox-proof > proof.txt`, then read proof.txt using the shell and reply with its contents.',
+            );
+            expect(await waitForReply(102)).toContain('sandbox-proof');
             if (systemdService) {
                 let backup = '';
                 await waitFor(
@@ -402,25 +399,17 @@ test.skipIf(!enabled)(
             }
             await stop();
             await start();
-            if (containerImage || systemdService) {
-                enqueue(
-                    103,
-                    'Use the shell to read proof.txt and reply with its contents. Also recall the name of my imaginary cat.',
-                );
-                const reply = await waitForReply(103);
-                expect(reply).toContain('sandbox-proof');
-                expect(reply).toMatch(/zephyr|зефир/i);
-            } else {
-                enqueue(102, 'What was the name of my imaginary cat? Reply with its name.');
-                expect(await waitForReply(102)).toMatch(/zephyr|зефир/i);
-                expect((await db`select status from updates where id = 102`)[0]?.status).toBe(
-                    'done',
-                );
-                expect(
-                    (await db`select count(*)::int as count from events where update_id = 102`)[0]
-                        ?.count,
-                ).toBe(1);
-            }
+            enqueue(
+                103,
+                'Use the shell to read proof.txt and reply with its contents. Also recall the name of my imaginary cat.',
+            );
+            const reply = await waitForReply(103);
+            expect(reply).toContain('sandbox-proof');
+            expect(reply).toMatch(/zephyr|зефир/i);
+            expect(
+                (await db`select count(*)::int as count from events where update_id = 103`)[0]
+                    ?.count,
+            ).toBe(1);
         } finally {
             try {
                 await stop();

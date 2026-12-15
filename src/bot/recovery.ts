@@ -1,9 +1,11 @@
 import { and, eq, isNotNull, or } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
+import { isExpiredGroupReply } from './pending-replies';
 import type { AgentSessions } from '../agent';
 import type { Db } from '../db/client';
-import { businessChats, chats, conversations, events } from '../db/schema';
-import type { Budgets } from './budget';
+import { businessChats, chats, conversations, events, pendingChatReplies } from '../db/schema';
 import { eventRequestId, hiddenEditedMessage } from './events';
+import type { Runs } from './runs';
 
 type PendingRun = {
     chatId: number;
@@ -16,6 +18,7 @@ type PendingRun = {
 };
 
 export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<PendingRun[]> {
+    const trigger = alias(events, 'trigger_event');
     const rows = await db
         .select({
             chatId: conversations.chatId,
@@ -26,19 +29,30 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
             updateId: events.updateId,
             reminderId: events.reminderId,
             userId: events.userId,
+            triggerUserId: trigger.userId,
+            triggerTime: trigger.occurredAt,
             businessOwnerUserId: businessChats.ownerUserId,
             occurredAt: events.occurredAt,
             chatType: chats.type,
         })
         .from(conversations)
         .leftJoin(events, eq(conversations.pendingRunEventId, events.id))
+        .leftJoin(
+            pendingChatReplies,
+            and(
+                eq(pendingChatReplies.chatId, conversations.chatId),
+                eq(pendingChatReplies.topicId, conversations.topicId),
+                eq(pendingChatReplies.eventId, events.id),
+            ),
+        )
+        .leftJoin(trigger, eq(trigger.id, pendingChatReplies.triggerEventId))
         .leftJoin(chats, eq(conversations.chatId, chats.id))
         .leftJoin(businessChats, eq(conversations.chatId, businessChats.chatId))
         .where(isNotNull(conversations.pendingRunEventId));
 
     const runs: PendingRun[] = [];
     for (const row of rows) {
-        const userId = row.businessOwnerUserId ?? row.userId;
+        const userId = row.businessOwnerUserId ?? row.triggerUserId ?? row.userId;
         if (
             row.eventId === null ||
             (row.updateId === null && row.reminderId === null) ||
@@ -62,7 +76,6 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
                 );
             continue;
         }
-        const privateChat = row.chatType === 'private' || row.chatType === 'business';
         runs.push({
             chatId: row.chatId,
             topicId: row.topicId,
@@ -73,29 +86,33 @@ export async function pendingRuns(db: Db, groupReplyAgeMs: number): Promise<Pend
             canResume:
                 !row.pendingReset &&
                 !row.pendingRotation &&
-                (privateChat || Date.now() - row.occurredAt.getTime() <= groupReplyAgeMs),
+                !isExpiredGroupReply(
+                    row.chatType,
+                    row.triggerTime ?? row.occurredAt,
+                    groupReplyAgeMs,
+                ),
         });
     }
     return runs;
 }
 
-export function startRecovery(sessions: AgentSessions, budgets: Budgets, runs: PendingRun[]) {
+export function startRecovery(sessions: AgentSessions, runs: Runs, pending: PendingRun[]) {
     const byChat = new Map<number, Map<number, Promise<void>>>();
     const all: Promise<void>[] = [];
-    for (const run of runs) {
+    for (const run of pending) {
         const key = { chatId: run.chatId, topicId: run.topicId };
         const task = (async () => {
             try {
                 const result = await sessions.recover(key, run.requestId);
                 if (result)
-                    await budgets.record(
+                    await runs.record(
                         key,
                         run.userId,
                         run.eventId,
                         result.cumulativeUsage,
                         result.settlement.status === 'done',
                     );
-                else await budgets.abandon(key);
+                else await runs.abandon(key);
             } catch (error) {
                 console.error('Run recovery failed', { ...key, updateId: run.updateId }, error);
             }
@@ -108,7 +125,7 @@ export function startRecovery(sessions: AgentSessions, budgets: Budgets, runs: P
     const done = Promise.all(all).then(() => {});
     return {
         done,
-        async waitForChat(chatId: number, topicId?: number) {
+        async waitForChat(this: void, chatId: number, topicId?: number) {
             const tasks = byChat.get(chatId);
             if (!tasks) return;
             if (topicId === undefined) await Promise.all(tasks.values());

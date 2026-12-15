@@ -8,8 +8,8 @@ import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events, optOuts, usage } from '../db/schema';
-import { createBudgets } from './budget';
 import { pendingRuns, resumeVisibleRequest, startRecovery } from './recovery';
+import { createRuns } from './runs';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const cases = [
@@ -76,9 +76,7 @@ for (const scenario of cases) {
                         occurredAt: new Date(Date.now() - scenario.age),
                     })
                     .returning();
-                await db
-                    .insert(conversations)
-                    .values({ ...key, sessionId: 'test', pendingRunEventId: original.id });
+                await db.insert(conversations).values({ ...key, pendingRunEventId: original.id });
                 await db.insert(events).values({
                     updateId: 502,
                     chatId,
@@ -149,7 +147,7 @@ for (const scenario of cases) {
                     ),
                     fauxAssistantMessage('done'),
                 ]);
-                const budgets = createBudgets(db, {});
+                const runs = createRuns(db);
                 const pending = await pendingRuns(db, 15 * 60_000);
                 expect(pending).toHaveLength(1);
                 sessions = await createAgentSessions({
@@ -167,7 +165,7 @@ for (const scenario of cases) {
                         },
                     },
                 });
-                await startRecovery(sessions, budgets, pending).done;
+                await startRecovery(sessions, runs, pending).done;
                 if (scenario.resume) expect(replies).toEqual(['recovered']);
                 else {
                     expect(replies).toEqual([]);
@@ -178,7 +176,7 @@ for (const scenario of cases) {
                 const aliceTotal = alice.inputTokens + alice.outputTokens + alice.cacheReadTokens;
                 expect(aliceTotal).toBeGreaterThan(0);
                 expect((await db.select().from(conversations))[0]?.pendingRunEventId).toBeNull();
-                await startRecovery(sessions, budgets, pending).done;
+                await startRecovery(sessions, runs, pending).done;
                 const [sameAlice] = await db
                     .select()
                     .from(usage)
@@ -201,7 +199,7 @@ for (const scenario of cases) {
                     })
                     .returning();
                 faux.setResponses([fauxAssistantMessage('new reply')]);
-                await budgets.start(key, next.id);
+                await runs.start(key, next.id);
                 const result = await sessions.run(key, {
                     eventId: next.id,
                     generation: 0,
@@ -209,7 +207,7 @@ for (const scenario of cases) {
                     model: 'test',
                     text: 'second user',
                 });
-                await budgets.record(key, 43, next.id, result.cumulativeUsage);
+                await runs.record(key, 43, next.id, result.cumulativeUsage);
                 const rows = await db.select().from(usage);
                 const bob = rows.find((row) => row.accountType === 'user' && row.accountId === 43)!;
                 const chat = rows.find((row) => row.accountType === 'chat')!;
@@ -248,7 +246,6 @@ test.skipIf(!databaseUrl)(
             await db.insert(conversations).values({
                 chatId: -200,
                 topicId: 0,
-                sessionId: '-200_0',
                 pendingRunEventId: 999999,
             });
             const runs = await pendingRuns(db, 15 * 60_000);
@@ -277,7 +274,6 @@ test.skipIf(!databaseUrl)(
             await db.insert(conversations).values({
                 chatId: 55,
                 topicId: 0,
-                sessionId: '55_0',
                 pendingRunEventId: event.id,
             });
             const faux = fauxProvider({ provider: 'opencode-go', models: [{ id: 'test' }] });
@@ -302,7 +298,7 @@ test.skipIf(!databaseUrl)(
                     return undefined;
                 },
             };
-            const recovery = startRecovery(slowSessions, createBudgets(db, {}), activePending);
+            const recovery = startRecovery(slowSessions, createRuns(db), activePending);
             await recovery.waitForChat(999);
             let unblocked = false;
             const waiting = recovery.waitForChat(55).then(() => {

@@ -16,7 +16,7 @@ Maintainable Telegram AI bot on Bun, `pi-durable`, PostgreSQL, and a SolidJS Min
 ### Single PostgreSQL store
 
 - Drizzle ORM manages all persistent state in PostgreSQL:
-    - Telegram state: `users`, `chats`, `chat_members`, `updates`, `events` (with generated `search_text` and trigram/ref/time indexes), `conversations`, `opt_outs`, `settings`, `usage`, `summaries`.
+    - Telegram state: `users`, `chats`, `chat_members`, `updates`, `events` (with generated `search_text` and trigram/ref/time indexes), `conversations`, `opt_outs`, `settings`, `usage`.
     - Durable agent state: `pi_*` tables backing `PostgresStorage`, a PostgreSQL `Storage` implementation for `@earendil-works/pi-durable`.
     - Chat workspaces: `workspaces` table storing gzipped `just-bash` virtual filesystem snapshots per chat (25 MB uncompressed cap).
 - Stored Telegram `events` remain the authoritative record for history search, privacy redaction, and session rebuilds.
@@ -36,7 +36,7 @@ Maintainable Telegram AI bot on Bun, `pi-durable`, PostgreSQL, and a SolidJS Min
 - Agent interacts with Telegram only via `send_reply` and `react` tools; long replies chunk cleanly at 4,096 characters.
 - `shell` runs `just-bash` in-process over the chat's persisted virtual filesystem (network disabled, optional JS execution).
 - `history` browses and searches authorized, non-opted-out chat history with optional `query`, `author`, chronological paging (`beforeRef`/`afterRef`), surrounding context (`aroundRef`), and ISO-8601 `since`/`until` filters, backed by `events.search_text` (`pg_trgm`) and ref/time indexes.
-- Optional `web_search` via Radius (`RADIUS_TOKEN`).
+- `web_search` via Parallel with Exa fallback (keyless MCP).
 
 ### Conversations, UX, and settings
 
@@ -58,13 +58,12 @@ Maintainable Telegram AI bot on Bun, `pi-durable`, PostgreSQL, and a SolidJS Min
 
 - Updates persist before processing; poison-pill updates dead-letter to `failed` after bounded retries so a bad update cannot wedge a chat; completed `updates` rows prune after 24 hours.
 - Non-blocking per-chat startup recovery: resumes interrupted runs within policy (private chats always; groups within `GROUP_REPLY_MAX_AGE_SECONDS`, default 15 min) if no reset/rotation/opt-out invalidates them; otherwise aborts cleanly before scheduling and records partial usage.
-- Scheduled `pg_dump --format=custom` backups with tiered retention (recent + hourly + daily) and transactional `pg_restore` CLI (`src/backup/cli.ts`), covering Telegram data, `pi-durable` sessions, and chat workspaces atomically in one dump.
+- Daily UTC PostgreSQL dumps: keep daily copies for a week, twice-weekly copies for the next 30 days, and weekly copies for the next 26 weeks. Transactional restore via `src/backup/cli.ts`.
 
 ## Verification and remaining beta checklist
 
 - Integration tests cover PostgreSQL `pi-durable` storage conformance, conversations, settings resolution, opt-outs, resets, budgets, sandbox isolation/quota, startup recovery/mismatch/replay, web search, and backup/restore.
 - Before beta cutover:
-    - Run legacy SQLite user/summary migration (`bun run db:import-legacy`, `src/db/import-legacy.ts`) against production snapshot and validate counts.
     - Run live generation and app E2E tests (`RUN_LIVE_GENERATION_TESTS=1`) against OpenCode Go models.
     - Smoke-test deployed container/NixOS service, Mini App URL, Telegram commands, and restore drill.
 - Deferred post-beta: Codex provider, non-image media, long-term memory (`/summary`), user-data deletion command, paid budget tiers.

@@ -122,7 +122,6 @@ export const conversations = pgTable(
     {
         chatId: bigint('chat_id', { mode: 'number' }).notNull(),
         topicId: bigint('topic_id', { mode: 'number' }).default(0).notNull(),
-        sessionId: text('session_id').notNull(),
         contextEventId: bigint('context_event_id', { mode: 'number' }).default(0).notNull(),
         generation: bigint('generation', { mode: 'number' }).default(0).notNull(),
         pendingRotation: boolean('pending_rotation').default(false).notNull(),

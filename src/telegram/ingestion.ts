@@ -5,7 +5,6 @@ import { commandName } from '../bot/events';
 import type { Db } from '../db/client';
 import { updates } from '../db/schema';
 import { callbackChatId } from './character';
-import { hasMessageContent } from './messages';
 
 const allowedUpdates = [
     'message',
@@ -46,7 +45,7 @@ export interface IngestionApi {
 interface IngestionOptions {
     db: Db;
     api: IngestionApi;
-    processUpdate(this: void, update: Update, context: { deferReply: boolean }): Promise<void>;
+    processUpdate(this: void, update: Update): Promise<void>;
     onError?(this: void, error: Error): void;
     doneRetentionMs?: number;
     pruneIntervalMs?: number;
@@ -55,13 +54,13 @@ interface IngestionOptions {
     botUsername?: string;
 }
 
-export function forumTopicId(message: Message): number {
+function forumTopicId(message: Message): number {
     return message.chat.type === 'supergroup' && message.chat.is_forum
         ? (message.message_thread_id ?? 0)
         : 0;
 }
 
-export function isPrivateTrace(update: Update, botUsername?: string): boolean {
+function isPrivateTrace(update: Update, botUsername?: string): boolean {
     return (
         !!update.message &&
         update.message.chat.type === 'private' &&
@@ -103,33 +102,6 @@ function lane(update: Update, botUsername?: string): string {
         return `chat:${message.chat.id}:topic:${forumTopicId(message)}`;
     if (chat) return `chat:${chat.id}`;
     return 'other';
-}
-
-function privateMessage(update: Update | undefined) {
-    const message = update?.message;
-    if (
-        !message ||
-        message.chat.type !== 'private' ||
-        message.from?.is_bot ||
-        message.ephemeral_message_id !== undefined
-    )
-        return false;
-    const text = message.text ?? message.caption ?? '';
-    return hasMessageContent(message) && !text.startsWith('/');
-}
-
-function businessBurstMessage(update: Update | undefined) {
-    const message = update?.business_message;
-    if (!message || !message.from || message.from.is_bot || message.sender_business_bot)
-        return undefined;
-    if (hasMessageContent(message)) return message;
-}
-
-function shouldDeferReply(current: Update, next: Update | undefined) {
-    if (privateMessage(current) && privateMessage(next)) return true;
-    const first = businessBurstMessage(current);
-    const second = businessBurstMessage(next);
-    return first !== undefined && second !== undefined && first.from?.id === second.from?.id;
 }
 
 function retryDelay(error: Error, delay: number) {
@@ -211,32 +183,14 @@ export function createIngestion({
         queues.set(key, queue);
 
         const worker = Promise.resolve().then(async () => {
-            let debounced: Update | undefined;
             while (queue.length && !signal.aborted) {
-                const trailing = queue.at(-1);
-                const business = businessBurstMessage(trailing);
-                if (
-                    trailing !== debounced &&
-                    (privateMessage(trailing) ||
-                        (business &&
-                            business.from?.id === business.chat.id &&
-                            !(business.text ?? business.caption ?? '').startsWith('/')))
-                ) {
-                    const last = trailing;
-                    await wait(650, signal);
-                    if (signal.aborted) break;
-                    if (queue.at(-1) !== last) continue;
-                    debounced = last;
-                }
                 const current = queue[0];
                 let delay = initialRetryDelayMs;
                 let attempts = 0;
 
                 while (!signal.aborted) {
                     try {
-                        await processUpdate(current, {
-                            deferReply: shouldDeferReply(current, queue[1]),
-                        });
+                        await processUpdate(current);
                         await db
                             .update(updates)
                             .set({ status: 'done' })

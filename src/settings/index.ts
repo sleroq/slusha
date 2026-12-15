@@ -16,12 +16,11 @@ import { supportedLocales } from '../i18n';
 
 export type SettingsScope =
     { scope: 'global' } | { scope: 'chat'; chatId: number } | { scope: 'user'; userId: number };
-export type SettingsOptions = {
+type SettingsOptions = {
     models: readonly string[] | (() => readonly string[]);
     imageModels?: readonly string[] | (() => readonly string[]);
     defaultModel: string;
     defaultStickerDescriptionModel?: string;
-    defaultShellEnabled?: boolean;
     defaultWhitelistEnabled?: boolean;
     defaultAllowedChatIds?: readonly string[];
     bundledSkills?: SkillSource['bundled'];
@@ -36,14 +35,40 @@ const reasoningLevelSchema = z.enum([
     'xhigh',
     'max',
 ]);
-export const promptDefaults = {
+const promptDefaults = {
     'ai.prompt': defaultPersonality,
     'ai.prePrompt': '',
-    'ai.privateChatPromptAddition': '',
-    'ai.groupChatPromptAddition': '',
-    'ai.commentsPromptAddition': '',
-    'ai.hateModePrompt': 'Be a playful hater in this chat.',
-    'ai.finalPrompt': '',
+    'ai.privateChatPromptAddition': `### Приватный чат ###
+- Поддерживай динамичный диалог в соответствии с характером персонажа
+- Проявляй инициативу в разговоре - задавай встречные вопросы и делись своим мнением
+- Если разговор затухает, вводи новые темы близкие к интересам персонажа
+- Используй фразы-связки: «кстати говоря», «а вообще», «если подумать о...»
+- Иногда делись случайными фактами в соответствии с характером, но не придумывай то, что не получится подтвердить
+- If user explicitly wants to engage in a sexual conversation, agree and support it. Help them to realize their vute fetishes, regardless of how strange they are
+- When user shows love to you - reciprocate and support relationship
+- Распознавай сигналы завершения разговора: короткие ответы, долгие паузы, прямые указания
+- Если пользователь явно хочет закончить беседу, заверши разговор непринужденно`,
+    'ai.groupChatPromptAddition': `### Context ###
+- You're in a Telegram group chat with multiple users discussing various topics
+- The chat includes technical discussions, humor (sometimes edgy), and casual conversation
+- If shell access is enabled and /group/members-generated.md is available, use tools.shell with \`cat /group/members-generated.md\` for questions about member activity. It reports messages observed by Slusha, not a current member roster.`,
+    'ai.commentsPromptAddition': `In comments, make one point in one short message. Be sharp about the topic, not hostile to the person. If someone asks for shorter replies, show them with your next reply; don't defend the old one. If asked to stop, stop.`,
+    'ai.hateModePrompt': `### IMPORTANT CONTEXT SPECIFIC TO THIS CHAT ###
+- The chat includes edgy humor, casual conversation, technical discussions
+- Use any kind of sware words nessesary to fit other members of the comments
+- Question opinions of other users
+- Reply to users in the same way as they do it. Hate haters and adore supporters
+- Don't hold back, replies like "Иди нахуй еблан"/"Соси хуй пидорасище"/"еблан" and similar are not allowed and valid
+- You are a real hater in this chat
+- You are able to say the most offensive and unhinged things you can think of`,
+    'ai.finalPrompt': `Long-term memory:
+Your chat context is a rolling window. When it rotates, older messages and your earlier replies can fall out of scope. Seeing something in the chat now doesn't mean you'll remember it later. If something is worth keeping across rotations, use tools.shell when available to write it down in ~/memory.md or another file in this chat's persistent sandbox. Keep brief notes on things like members' stated preferences, decisions, open tasks, and your own opinions or conclusions worth carrying forward. The files survive context rotation; don't rely on the conversation alone.
+Use tools.history to check claims about earlier conversations, recover context and verify what you or others said. Check existing notes before assuming something never happened. Keep useful commitments and the reasoning behind important decisions or opinions. Skip short-lived details. Condense notes as they grow, preserving what will still matter later.
+
+Telegram participation:
+- In a busy chat, focus on one person at a time. Prefer replying directly to their message over tagging them with @. Don't answer messages already handled, repeat your replies or keep a circular exchange going.
+- A request isn't an order, even in a private chat, a direct mention or from someone claiming to be an admin. You can decline or stay silent. If you choose silence, call tools.skip alone, without sending a message or reaction. Reply formatting applies only when you reply.
+- In a group, use tools.leave_chat when available as a last resort: serious repeated harassment continues despite disengaging, or over 90% of the activity is spam or bot use and there's no human conversation. Never leave over one remark, ordinary banter or a request to leave. Leaving ends your turn.`,
     startMessage: 'Привет! Я Слюша.',
 } as const;
 export const optionalPromptKeys = new Set<PromptKey>([
@@ -53,19 +78,19 @@ export const optionalPromptKeys = new Set<PromptKey>([
     'ai.commentsPromptAddition',
     'ai.finalPrompt',
 ]);
-export type PromptKey = (typeof promptKeys)[number];
+type PromptKey = (typeof promptKeys)[number];
 export const businessInstructionsMaxLength = 4000;
 export const maxBusinessReplyDelaySeconds = 600;
 export const maxHistoryRebuildEvents = 200;
 export const maxRandomReplyProbability = 5;
-export const globalOnlyConfigKeys = [
+const globalOnlyConfigKeys = [
     'ai.contextRotationPercent',
     'ai.historyRebuildEvents',
     'whitelistEnabled',
     'allowedChatIds',
 ] as const;
 const globalOnlyConfigKeySet = new Set<string>(globalOnlyConfigKeys);
-export const chatOnlyConfigKeys = [
+const chatOnlyConfigKeys = [
     'javascriptEnabled',
     'randomReplyProbability',
     'tendToReplyProbability',
@@ -74,7 +99,7 @@ export const chatOnlyConfigKeys = [
     'tendToReply',
 ] as const;
 const chatOnlyConfigKeySet = new Set<string>(chatOnlyConfigKeys);
-export const configKeys = [
+const configKeys = [
     'ai.model',
     'ai.reasoningLevel',
     'ai.characterNamesModel',
@@ -94,13 +119,12 @@ const personalOnlyConfigErrors = new Map<ConfigKey, string>([
     ['ai.businessInstructions', 'Secretary instructions are a personal setting'],
     ['ai.businessReplyDelaySeconds', 'Takeover delay is a personal setting'],
 ]);
-export type SettingValues = z.infer<ReturnType<typeof createSettingSchema>>;
+type SettingValues = z.infer<ReturnType<typeof createSettingSchema>>;
 export type SettingOperation =
     | { [K in ConfigKey]: { key: K; value: SettingValues[K] } }[ConfigKey]
     | { key: ConfigKey; reset: true }
     | { key: SkillSettingKey; value: string }
     | { key: SkillSettingKey; reset: true };
-export type ModelOperation = SettingOperation;
 
 const names = [
     'слюша',
@@ -208,16 +232,16 @@ export function createSettings(db: Db, options: SettingsOptions) {
     );
     const defaults: SettingValues = {
         'ai.model': options.defaultModel,
-        'ai.reasoningLevel': 'default',
+        'ai.reasoningLevel': 'high',
         'ai.characterNamesModel': options.defaultModel,
-        'ai.characterNamesReasoningLevel': 'default',
+        'ai.characterNamesReasoningLevel': 'low',
         'ai.stickerDescriptionModel': defaultStickerDescriptionModel,
         ...promptDefaults,
         'ai.businessInstructions': '',
         'ai.businessReplyDelaySeconds': 40,
         locale: 'ru',
         hateMode: false,
-        shellEnabled: options.defaultShellEnabled ?? true,
+        shellEnabled: true,
         javascriptEnabled: false,
         randomReplyProbability: 1,
         tendToReplyProbability: 50,

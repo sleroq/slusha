@@ -7,8 +7,8 @@ import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import { createAgentSessions, PostgresStorage } from '../agent';
 import { createDb } from '../db/client';
 import { chats, conversations, events } from '../db/schema';
-import { createBudgets } from './budget';
 import { pendingRuns, startRecovery, resumeRequest } from './recovery';
+import { createRuns } from './runs';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -57,7 +57,6 @@ test.skipIf(!databaseUrl)(
                 .returning();
             await db.insert(conversations).values({
                 ...key,
-                sessionId: 'test',
                 contextEventId: old.id,
                 pendingRunEventId: current.id,
             });
@@ -113,7 +112,7 @@ test.skipIf(!databaseUrl)(
                     },
                 },
             });
-            await startRecovery(sessions, createBudgets(db, {}), pending).done;
+            await startRecovery(sessions, createRuns(db), pending).done;
             expect(faux.state.callCount).toBe(0);
             expect(replies).toEqual([]);
             expect((await db.select().from(conversations))[0]?.pendingRunEventId).toBeNull();

@@ -44,6 +44,29 @@ async function readStoredEntries(
 }
 
 test.skipIf(!databaseUrl)(
+    'a rejected workspace write leaves the previous agent instructions in effect',
+    async () => {
+        await withSchema(async (db) => {
+            const sandbox = createSandbox({ db });
+            const scope = { chatId: 1 };
+            try {
+                await sandbox.execute({ ...scope, command: 'echo saved > ~/agent.md' });
+                // Reject new writes without invalidating the existing snapshot.
+                await db.execute(
+                    'ALTER TABLE workspaces ADD CONSTRAINT reject_write CHECK (false) NOT VALID',
+                );
+                expect(
+                    sandbox.execute({ ...scope, command: 'echo unsaved > ~/agent.md' }),
+                ).rejects.toThrow();
+                expect(await sandbox.readAgentFile(scope)).toBe('saved');
+            } finally {
+                await sandbox.close();
+            }
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
     'execution, persistence, isolation, JavaScript and network policy',
     async () => {
         await withSchema(async (db) => {

@@ -15,7 +15,6 @@ let activeWorkers = 0;
 const workerWaiters: (() => void)[] = [];
 
 function waitForWorkerSlot(signal?: AbortSignal): Promise<void> {
-    if (activeWorkers < maxWorkers) return Promise.resolve();
     if (signal?.aborted) {
         return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
     }

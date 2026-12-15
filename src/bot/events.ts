@@ -181,7 +181,13 @@ export async function pendingEvent(db: Db, key: AgentKey) {
         .leftJoin(trigger, eq(trigger.id, pendingChatReplies.triggerEventId))
         .where(and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId)))
         .limit(1);
-    return source;
+    if (!source) return;
+    // The last message in a batch can be from a bystander. Tools act for the requester.
+    const request =
+        source.trigger && source.trigger.userId !== source.event.userId
+            ? source.trigger
+            : source.event;
+    return { ...source, request };
 }
 
 export function requestsDirectMessage(event: Event, chatType: string) {
@@ -248,7 +254,7 @@ export async function reminderSource(
 ): Promise<ReminderSource | undefined> {
     const source = await pendingEvent(db, key);
     if (!source) return;
-    const { event, chatType } = source;
+    const { request: event, chatType } = source;
     if (
         event.kind !== 'message' ||
         event.optedOut ||
@@ -269,7 +275,7 @@ export async function reminderSource(
             sourceRef: messageRef(event.messageId),
         };
     }
-    if ((await groupDirectMessageRecipient(db, settings, source)) !== undefined)
+    if ((await groupDirectMessageRecipient(db, settings, { event, chatType })) !== undefined)
         return { eventId: event.id, userId: event.userId, dm: true };
 }
 

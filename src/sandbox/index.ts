@@ -18,7 +18,6 @@ export interface SandboxScope {
 export interface ExecuteOptions extends SandboxScope {
     command: string;
     javascriptEnabled?: boolean;
-    timeoutMs?: number;
 }
 
 export interface ExecuteResult {
@@ -199,7 +198,7 @@ export function createSandbox({ db, readMembersReport }: SandboxOptions) {
                 const bash = new Bash({
                     fs: mountedFs ?? fs,
                     javascript: request.javascriptEnabled === true,
-                    executionLimits: { maxExecutionTimeMs: request.timeoutMs ?? 30_000 },
+                    executionLimits: { maxExecutionTimeMs: 30_000 },
                 });
 
                 const entries = await loadSnapshot(chatId);
@@ -236,7 +235,6 @@ export function createSandbox({ db, readMembersReport }: SandboxOptions) {
 
                 const nextEntries = await snapshot(fs);
                 const afterJson = JSON.stringify(nextEntries);
-                agentFileCache.set(chatId, extractAgentFile(nextEntries));
                 if (afterJson !== beforeJson) {
                     const compressed = gzipSync(Buffer.from(afterJson, 'utf8'));
                     await db
@@ -248,6 +246,7 @@ export function createSandbox({ db, readMembersReport }: SandboxOptions) {
                         });
                 }
 
+                agentFileCache.set(chatId, extractAgentFile(nextEntries));
                 return result;
             });
         },

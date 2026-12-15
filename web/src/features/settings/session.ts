@@ -1,5 +1,5 @@
-import { type QueryClient, useQuery, useQueryClient } from '@tanstack/solid-query';
-import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
+import { useQuery, useQueryClient } from '@tanstack/solid-query';
+import { createEffect, createMemo, createSignal } from 'solid-js';
 import type {
     ConfigField,
     ConfigResponse,
@@ -7,8 +7,6 @@ import type {
 } from '../../../../shared/config-contract.ts';
 import { ConfigApiError, loadConfig, saveConfig } from './api.ts';
 import { createSettingsDraft } from './draft.ts';
-
-export type ConfigQueryKey = readonly ['config', string, number?];
 
 export function configQueryKey(selection: ConfigSelection | undefined) {
     if (!selection) return ['config', 'launch'] as const;
@@ -26,22 +24,14 @@ function sameSelection(left: ConfigSelection | undefined, right: ConfigSelection
     return left?.scope === right?.scope && left?.chatId === right?.chatId;
 }
 
-function authValue(auth: string | (() => string)) {
-    if (auth instanceof Function) return auth();
-    return auth;
-}
-
 export function createSettingsSession(props: {
-    auth: string | (() => string);
+    auth: () => string;
     selection: () => ConfigSelection | undefined;
     onCanonicalSelection: (selection: ConfigSelection) => void;
     onSaved?: () => void;
-    queryClient?: QueryClient;
     enabled?: () => boolean;
 }) {
-    // The client is an owner-lifetime dependency, not reactive session state.
-    const injectedClient = untrack(() => props.queryClient);
-    const client = injectedClient ?? useQueryClient();
+    const client = useQueryClient();
     const draft = createSettingsDraft();
     const [saving, setSaving] = createSignal(false);
     const [saveError, setSaveError] = createSignal<ConfigApiError>();
@@ -50,7 +40,7 @@ export function createSettingsSession(props: {
 
     const query = useQuery<ConfigResponse, ConfigApiError>(() => ({
         queryKey: configQueryKey(props.selection()),
-        queryFn: ({ signal }) => loadConfig(authValue(props.auth), props.selection(), signal),
+        queryFn: ({ signal }) => loadConfig(props.auth(), props.selection(), signal),
         retry: false,
         refetchOnWindowFocus: false,
         enabled: props.enabled?.() ?? true,
@@ -139,7 +129,7 @@ export function createSettingsSession(props: {
         setSaveError(undefined);
 
         try {
-            const response = await saveConfig(authValue(props.auth), selection, operations);
+            const response = await saveConfig(props.auth(), selection, operations);
             client.setQueryData(configQueryKey(selection), response);
 
             const responseSelection = selectionFor(response);
@@ -185,7 +175,6 @@ export function createSettingsSession(props: {
     }
 
     return {
-        client,
         query,
         draft,
         fields,
@@ -203,5 +192,3 @@ export function createSettingsSession(props: {
         cancelReset,
     };
 }
-
-export type SettingsSession = ReturnType<typeof createSettingsSession>;

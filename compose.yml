@@ -76,7 +76,6 @@ services:
             LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-}
             WEB_APP_URL: ${WEB_APP_URL:-}
             WEB_PORT: ${WEB_PORT:-8080}
-            SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
             BACKUP_DIR: /app/backups
         volumes:
             - backup-data:/app/backups

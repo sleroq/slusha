@@ -18,8 +18,8 @@ import type { BusinessConnection, ChatFullInfo, Update, User } from 'grammy/type
 import postgres from 'postgres';
 import { z } from 'zod';
 import { fauxCodemodeCall } from '../agent/codemode-fixture';
-import { createAgentSessions, PostgresStorage } from '../agent';
-import type { ReminderActions } from '../agent/reminders';
+import type { AgentSessions } from '../agent';
+import { loadBundledSkills } from '../agent/skills';
 import { createCharacters } from '../characters';
 import { createDb } from '../db/client';
 import {
@@ -32,17 +32,19 @@ import {
     replyTraces,
     updates,
     usage,
+    workspaces,
 } from '../db/schema';
 import { createLinkReader } from '../link-reader/client';
 import { createSandbox } from '../sandbox';
 import { createSettings } from '../settings';
 import { createIngestion } from '../telegram/ingestion';
-import { createTelegramTyping } from '../telegram/typing';
+
 import { startTelemetry } from '../telemetry';
 import { createBudgets, type BudgetLimits } from './budget';
-import { createAgentActions, createConversationHandler } from './conversation';
-import { readGroupTitle, reminderSource } from './events';
-import { pendingRuns, resumeRequest, startRecovery } from './recovery';
+import { openBotRuntime } from './runtime';
+import { flushReply } from './reply-fixture';
+import { readMemberActivity } from './member-activity';
+import { rememberMessage } from './events';
 import { recordReplyTraces } from './reply-traces';
 
 type TelegramFailures = {
@@ -99,7 +101,6 @@ async function appFixture(
     tracing?: Pick<ReturnType<typeof startTelemetry>, 'telemetry' | 'lookupTrace'>,
     readPage?: ReturnType<typeof createLinkReader>,
     creatorId?: number,
-    options: { chatReplyDelayMs?: number } = { chatReplyDelayMs: 0 },
 ) {
     if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
 
@@ -109,8 +110,11 @@ async function appFixture(
     const url = new URL(databaseUrl);
     url.searchParams.set('options', `-c search_path=${schema}`);
     const { db, sql, close } = createDb(url.toString());
-    const sandbox = createSandbox({ db });
-    let sessions: Awaited<ReturnType<typeof createAgentSessions>> | undefined;
+    const sandbox = createSandbox({
+        db,
+        readMembersReport: (chatId) => readMemberActivity(db, chatId),
+    });
+    let sessions: AgentSessions | undefined;
     try {
         await migrate(db, {
             migrationsFolder: join(import.meta.dir, '../db/migrations'),
@@ -131,7 +135,7 @@ async function appFixture(
         }[] = [];
         const deleted: number[] = [];
         const leftChats: unknown[] = [];
-        const resetChats: number[] = [];
+
         const telegram: TelegramFailures = {};
         const api = new Api('123:test', {
             fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -284,44 +288,9 @@ async function appFixture(
         const settings = createSettings(db, {
             models: ['test'],
             defaultModel: 'test',
+            bundledSkills: await loadBundledSkills(),
         });
-        const typing = createTelegramTyping(api);
-        const actions = createAgentActions({
-            db,
-            api,
-            typing,
-            settings,
-            readPage,
-            creatorId,
-            async shell(key, command) {
-                const result = await sandbox.execute({ chatId: key.chatId, command });
-                return `${result.stdout}\n${result.stderr}\nExit code: ${result.exitCode}`;
-            },
-        });
-        let reminderHandler = Promise.withResolvers<ReminderActions['fire']>();
         const budgets = createBudgets(db, limits);
-        async function openSessions(recover = false) {
-            reminderHandler = Promise.withResolvers<ReminderActions['fire']>();
-            const pending = recover ? await pendingRuns(db, 900_000) : [];
-            const opened = await createAgentSessions({
-                storage: await PostgresStorage.open(sql),
-                models,
-                actions,
-                readAgentFile: (key) => sandbox.readAgentFile(key),
-                telemetry: tracing?.telemetry,
-                readGroupTitle: (chatId) => readGroupTitle(db, chatId),
-                reminders: {
-                    source: (key) => reminderSource(db, settings, key),
-                    fire: async (...args) => (await reminderHandler.promise)(...args),
-                },
-                recoverOnStartup: async (key) => {
-                    if (!(await settings.isChatAllowed(key.chatId))) return undefined;
-                    return resumeRequest(pending, key);
-                },
-            });
-            return { opened, recovery: startRecovery(opened, budgets, pending) };
-        }
-        ({ opened: sessions } = await openSessions());
         const characters = createCharacters({
             db,
             generateNames: async () => ['Мира'],
@@ -344,37 +313,31 @@ async function appFixture(
                 });
             },
         });
-        let recovery: ReturnType<typeof startRecovery> | undefined;
-        const handlerOptions = {
-            db,
-            api,
-            typing,
-            sessions,
-            characters,
-            botId: 99,
-            botUsername: 'slusha_bot',
-            botToken: 'test',
-            creatorId,
-            settings,
-            budgets,
-            chatReplyDelayMs: options.chatReplyDelayMs,
-            async waitForRecovery(chatId: number) {
-                await recovery?.waitForChat(chatId);
-            },
-            imageModels: new Set(['test']),
-            adminIds: [42],
-            lookupTrace: tracing?.lookupTrace,
-            linkReaderEnabled: readPage !== undefined,
-            async resetFiles(chatId: number) {
-                resetChats.push(chatId);
-            },
-        };
-        function startHandler() {
-            const handler = createConversationHandler(handlerOptions);
-            reminderHandler.resolve(handler.processReminder);
-            return handler;
+        const imageModels = new Set(['test']);
+        async function open() {
+            const runtime = await openBotRuntime({
+                db,
+                sql,
+                models,
+                api,
+                settings,
+                budgets,
+                characters,
+                sandbox,
+                readPage,
+                creatorId,
+                imageModels,
+                botId: 99,
+                botUsername: 'slusha_bot',
+                botToken: 'test',
+                adminIds: [42],
+                telemetry: tracing?.telemetry,
+                lookupTrace: tracing?.lookupTrace,
+            });
+            sessions = runtime.sessions;
+            return runtime;
         }
-        let processUpdate = startHandler();
+        let runtime = await open();
         return {
             db,
             faux,
@@ -385,27 +348,27 @@ async function appFixture(
             readBusinessMessages,
             deleted,
             leftChats,
-            resetChats,
             telegram,
-            imageModels: handlerOptions.imageModels,
-            restart(this: void) {
-                processUpdate = startHandler();
+            imageModels,
+            async reopen(this: void, whileOffline?: () => Promise<void>) {
+                await runtime.sessions.close();
+                await whileOffline?.();
+                runtime = await open();
             },
-            async reopen(this: void, whileOffline: () => Promise<void>) {
-                await sessions!.close();
-                await whileOffline();
-                const reopened = await openSessions(true);
-                sessions = handlerOptions.sessions = reopened.opened;
-                recovery = reopened.recovery;
-                processUpdate = startHandler();
+            ingest: (update: Update) => runtime.processUpdate(update),
+            flushReply: (id: number) => flushReply(db, runtime.processUpdate, id),
+            async processUpdate(this: void, update: Update) {
+                await runtime.processUpdate(update);
+                if (update.message) await flushReply(db, runtime.processUpdate, update.update_id);
             },
-            processUpdate: (...args: Parameters<typeof processUpdate>) => processUpdate(...args),
-            startPendingReplies: () => processUpdate.startPendingReplies(),
-            actions,
+            startPendingReplies: () => runtime.processUpdate.startPendingReplies(),
+            get actions() {
+                return runtime.actions;
+            },
             settings,
             budgets,
             get sessions() {
-                return sessions!;
+                return runtime.sessions;
             },
             async snapshot(this: void) {
                 await sessions!.close();
@@ -413,9 +376,7 @@ async function appFixture(
                     await sql.unsafe(`DROP TABLE IF EXISTS "${table}_snap"`);
                     await sql.unsafe(`CREATE TABLE "${table}_snap" AS TABLE "${table}"`);
                 }
-                ({ opened: sessions } = await openSessions());
-                handlerOptions.sessions = sessions;
-                processUpdate = startHandler();
+                runtime = await open();
             },
             async restore(this: void) {
                 await sessions!.close();
@@ -423,9 +384,7 @@ async function appFixture(
                     await sql.unsafe(`TRUNCATE "${table}"`);
                     await sql.unsafe(`INSERT INTO "${table}" SELECT * FROM "${table}_snap"`);
                 }
-                ({ opened: sessions } = await openSessions());
-                handlerOptions.sessions = sessions;
-                processUpdate = startHandler();
+                runtime = await open();
             },
             async close() {
                 await sessions?.close();
@@ -443,6 +402,10 @@ async function appFixture(
         await admin.end();
         throw error;
     }
+}
+
+async function seedMessage(db: ReturnType<typeof createDb>['db'], update: Update) {
+    await rememberMessage(db, update.update_id, update.message!, 'message');
 }
 
 function update(
@@ -492,7 +455,7 @@ test.skipIf(!databaseUrl)(
             ]);
             await processUpdate(update(1, 'first message'));
             for (let id = 2; id <= 68; id++) {
-                await processUpdate(update(id, `chat message ${id}`), { deferReply: true });
+                await seedMessage(app.db, update(id, `chat message ${id}`));
             }
             capture();
             await processUpdate(update(69, 'seventieth message'));
@@ -505,7 +468,7 @@ test.skipIf(!databaseUrl)(
             expect(reminderIndex(reminded)).toBe(reminded.length - 2);
             expect(JSON.stringify(reminded.at(-1))).toContain('first message after the reminder');
 
-            await app.reopen(async () => {});
+            await app.reopen();
             capture();
             await processUpdate(update(71, 'next message after restart'));
             const resumed = transcript[2]!;
@@ -696,12 +659,12 @@ test.skipIf(!databaseUrl)('replies to anonymous group mentions but not to other 
 test.skipIf(!databaseUrl)(
     'regular replies debounce the same sender and retain the triggering route',
     async () => {
-        const app = await appFixture({}, undefined, undefined, undefined, undefined, {});
+        const app = await appFixture({});
         try {
             await app.db.insert(chats).values({ id: user.id, type: 'private', info: {} });
             const forum = { ...group, is_forum: true as const };
             function send(id: number, text: string, topic: number, from: User = user) {
-                return app.processUpdate({
+                return app.ingest({
                     update_id: id,
                     message: {
                         ...message(id, text, forum),
@@ -716,6 +679,8 @@ test.skipIf(!databaseUrl)(
             }
             const before = Date.now();
             await send(1, '@slusha_bot reply to me privately', 1);
+            await app.settings.setOption({ scope: 'global' }, 'ai.historyRebuildEvents', 0);
+            app.sessions.shouldRotate = async () => true;
             const first = (await pending())[0]!;
             expect(first.dueAt.getTime()).toBeGreaterThanOrEqual(before + 10_000);
             expect(first.dueAt.getTime()).toBeLessThanOrEqual(Date.now() + 10_000);
@@ -728,7 +693,11 @@ test.skipIf(!databaseUrl)(
             expect(followup.eventId).not.toBe(first.eventId);
             expect(followup.dueAt.getTime()).toBeGreaterThan(Date.now() + 9_000);
 
-            await send(3, 'Another person', 1, { id: 43, is_bot: false, first_name: 'Bob' });
+            await send(3, '@slusha_bot Another person', 1, {
+                id: 43,
+                is_bot: false,
+                first_name: 'Bob',
+            });
             expect((await pending())[0]!.dueAt).toEqual(followup.dueAt);
             await send(4, '@slusha_bot separate topic', 2);
             expect(await pending()).toHaveLength(2);
@@ -740,6 +709,7 @@ test.skipIf(!databaseUrl)(
                     const content = JSON.stringify(context.messages);
                     expect(content).toContain('@slusha_bot reply to me privately');
                     expect(content).toContain('Here are the details');
+                    expect(content).toContain('@slusha_bot Another person');
                     return fauxAssistantMessage(
                         [fauxCodemodeCall('send_reply', { text: 'Private answer' })],
                         { stopReason: 'toolUse' },
@@ -773,17 +743,30 @@ test.skipIf(!databaseUrl)(
     },
 );
 
+test.skipIf(!databaseUrl)('queued group replies expire while Slusha is offline', async () => {
+    await withApp(async ({ db, ingest, flushReply, reopen, faux }) => {
+        await ingest(update(1, '@slusha_bot hello', group));
+        expect(await db.select().from(pendingChatReplies)).toHaveLength(1);
+        await reopen(async () => {
+            await db.update(events).set({ occurredAt: new Date(0) });
+        });
+        await flushReply(1);
+        expect(faux.state.callCount).toBe(0);
+        expect(await db.select().from(pendingChatReplies)).toHaveLength(0);
+    });
+});
+
 test.skipIf(!databaseUrl)(
     'private replies wait once and active follow-ups run immediately',
     async () => {
-        const app = await appFixture({}, undefined, undefined, undefined, undefined, {});
+        const app = await appFixture({});
         try {
-            await app.processUpdate(update(1, 'First message'));
+            await app.ingest(update(1, 'First message'));
             const [first] = await app.db.select().from(pendingChatReplies);
             expect(first!.dueAt.getTime() - Date.now()).toBeGreaterThan(9_000);
 
             await app.db.update(pendingChatReplies).set({ dueAt: new Date(0) });
-            await app.processUpdate(update(2, 'More detail'));
+            await app.ingest(update(2, 'More detail'));
             const [next] = await app.db.select().from(pendingChatReplies);
             expect(next!.triggerEventId).toBe(first!.triggerEventId);
             expect(next!.eventId).not.toBe(first!.eventId);
@@ -821,7 +804,7 @@ test.skipIf(!databaseUrl)(
                     ),
                     fauxAssistantMessage('done'),
                 ]);
-                await app.processUpdate(update(3, 'Active follow-up'));
+                await app.ingest(update(3, 'Active follow-up'));
                 expect(app.sent.at(-1)?.text).toBe('Follow-up answer');
                 expect(await app.db.select().from(pendingChatReplies)).toHaveLength(0);
 
@@ -829,7 +812,7 @@ test.skipIf(!databaseUrl)(
                     .update(events)
                     .set({ occurredAt: new Date(Date.now() - 601_000) })
                     .where(eq(events.kind, 'bot_message'));
-                await app.processUpdate(update(4, 'Back after a break'));
+                await app.ingest(update(4, 'Back after a break'));
                 const [stale] = await app.db.select().from(pendingChatReplies);
                 expect(stale!.dueAt.getTime() - Date.now()).toBeGreaterThan(9_000);
             } finally {
@@ -1361,13 +1344,10 @@ test.skipIf(!databaseUrl)(
             await processUpdate(update(2, '/start'));
             sent.length = 0;
             const topic = { is_topic_message: true, message_thread_id: 7 } as const;
-            await processUpdate(
-                {
-                    update_id: 3,
-                    message: { ...message(3, groupText, group), ...topic },
-                },
-                { deferReply: true },
-            );
+            await seedMessage(db, {
+                update_id: 3,
+                message: { ...message(3, groupText, group), ...topic },
+            });
 
             function answer(text: string) {
                 return fauxAssistantMessage(
@@ -1593,9 +1573,7 @@ test.skipIf(!databaseUrl)(
         await withApp(async ({ db, faux, sent, processUpdate, reopen }) => {
             await processUpdate(update(1, '/start'));
             sent.length = 0;
-            await processUpdate(update(2, 'The workshop registration opens tomorrow.', group), {
-                deferReply: true,
-            });
+            await seedMessage(db, update(2, 'The workshop registration opens tomorrow.', group));
             const deadline = Date.now() + 4_000;
             let groupListing = '';
             faux.setResponses([
@@ -1866,11 +1844,9 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                         quote: { text: 'opted-out sentinel', position: 0, is_manual: true },
                     },
                 });
-                await app.processUpdate(
+                await seedMessage(
+                    app.db,
                     update(4, `over-budget sentinel ${'x'.repeat(500)}`, group),
-                    {
-                        deferReply: true,
-                    },
                 );
                 await app.processUpdate({
                     update_id: 5,
@@ -2180,7 +2156,7 @@ test.skipIf(!databaseUrl)(
                     'Could not generate a reply. Please try again.',
                 ]);
 
-                app.restart();
+                await app.reopen();
                 await app.processUpdate(traceCommand(3, 1001, { ...user, id: 43 }));
                 expect(app.sent).toHaveLength(2);
                 expect(projectRequests).toBe(0);
@@ -2357,7 +2333,7 @@ test.skipIf(!databaseUrl)(
 test.skipIf(!databaseUrl)(
     'delivery rights persist across handler restart and ingestion progresses through denied and restored sends',
     async () => {
-        await withApp(async ({ db, faux, sent, deleted, telegram, restart, processUpdate }) => {
+        await withApp(async ({ db, faux, sent, deleted, telegram, reopen, processUpdate }) => {
             telegram.sendError = {
                 code: 400,
                 description: 'Bad Request: not enough rights to send text messages to the chat',
@@ -2403,7 +2379,7 @@ test.skipIf(!databaseUrl)(
                 expect((await db.select().from(chats))[0]?.sendBlocked).toBe(true);
                 const calls = faux.state.callCount;
                 const sendAttempts = sent.length;
-                restart();
+                await reopen();
                 telegram.sendError = {
                     code: 403,
                     description: 'Forbidden: bot was blocked by the user',
@@ -2739,7 +2715,7 @@ test.skipIf(!databaseUrl)(
 test.skipIf(!databaseUrl)(
     'queued private messages produce one reply with the entire batch',
     async () => {
-        await withApp(async ({ db, faux, sent, processUpdate }) => {
+        await withApp(async ({ db, faux, sent, ingest, flushReply }) => {
             let context = '';
             faux.setResponses([
                 (input) => {
@@ -2760,7 +2736,7 @@ test.skipIf(!databaseUrl)(
             let polled = false;
             const ingestion = createIngestion({
                 db,
-                processUpdate,
+                processUpdate: ingest,
                 api: {
                     async getUpdates(_options, signal) {
                         if (!polled) {
@@ -2786,6 +2762,8 @@ test.skipIf(!databaseUrl)(
                     await Bun.sleep(10);
                 }
 
+                expect(faux.state.callCount).toBe(0);
+                await flushReply(2);
                 expect(context).toContain('first message');
                 expect(context).toContain('second message');
                 expect(faux.state.callCount).toBe(1);
@@ -2965,7 +2943,7 @@ test.skipIf(!databaseUrl)(
             await processUpdate(update(4, 'roomname hello', group));
             expect(faux.state.callCount).toBe(1);
             expect(prompt).toContain('preferred chat language is en');
-            expect(prompt).toContain('playful hater');
+            expect(prompt).toContain('real hater in this chat');
         });
     },
 );
@@ -3114,7 +3092,7 @@ test.skipIf(!databaseUrl)(
                 });
                 expect(faux.state.callCount).toBe(0);
 
-                await reopen(async () => {});
+                await reopen();
                 let context: readonly Message[] = [];
                 faux.setResponses([
                     (input) => {
@@ -3218,7 +3196,7 @@ test.skipIf(!databaseUrl)(
 test.skipIf(!databaseUrl)('summarizes reaction bursts without displacing messages', async () => {
     await withApp(async ({ db, faux, processUpdate }) => {
         const date = Math.floor(Date.now() / 1000);
-        await processUpdate(update(1, 'message before the burst', group), { deferReply: true });
+        await seedMessage(db, update(1, 'message before the burst', group));
         const people = ['Diana', 'Dan', 'Jean', 'Alice', 'Bob'];
         const reactions = Array.from({ length: 205 }, (_, i) => {
             const person = i % people.length;
@@ -3281,8 +3259,7 @@ test.skipIf(!databaseUrl)(
             ]);
             await processUpdate(update(1, 'initial'));
             sessions.shouldRotate = async () => true;
-            for (let id = 2; id <= 56; id++)
-                await processUpdate(update(id, `buffer-${id}`), { deferReply: true });
+            for (let id = 2; id <= 56; id++) await seedMessage(db, update(id, `buffer-${id}`));
             await processUpdate(update(57, '/optout'));
             await processUpdate(update(58, 'released secret'));
             await processUpdate(update(59, '/optin'));
@@ -3375,9 +3352,7 @@ test.skipIf(!databaseUrl)(
                 expect(context).toContain('toolCall');
 
                 now += 30 * 60 * 1000 - 1;
-                await processUpdate(update(3, 'passive recent history'), {
-                    deferReply: true,
-                });
+                await seedMessage(db, update(3, 'passive recent history'));
                 expect((await db.select().from(conversations))[0]?.generation).toBe(0);
                 await snapshot();
                 await settings.setOption({ scope: 'global' }, 'ai.historyRebuildEvents', 3);
@@ -3624,9 +3599,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([fauxAssistantMessage('done')]);
             await processUpdate(update(1, 'small seed'));
             sessions.shouldRotate = async () => true;
-            await processUpdate(update(2, `huge-seed-${'x'.repeat(1000)}`), {
-                deferReply: true,
-            });
+            await seedMessage(app.db, update(2, `huge-seed-${'x'.repeat(1000)}`));
             let context = '';
             faux.setResponses([
                 (input) => {
@@ -3644,12 +3617,9 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)('history searches past the most recent 100 events', async () => {
-    await withApp(async ({ actions, processUpdate }) => {
-        await processUpdate(update(1, 'older unique record'), {
-            deferReply: true,
-        });
-        for (let id = 2; id <= 105; id++)
-            await processUpdate(update(id, `message ${id}`), { deferReply: true });
+    await withApp(async ({ actions, db }) => {
+        await seedMessage(db, update(1, 'older unique record'));
+        for (let id = 2; id <= 105; id++) await seedMessage(db, update(id, `message ${id}`));
         expect(
             await actions.history!({ chatId: 42, topicId: 0 }, { query: 'older unique record' }),
         ).toContain('older unique record');
@@ -3665,7 +3635,7 @@ test.skipIf(!databaseUrl)(
             faux.setResponses([fauxAssistantMessage('done')]);
             await processUpdate(update(1, 'first seed'));
             sessions.shouldRotate = async () => true;
-            await processUpdate(update(2, 'second seed'), { deferReply: true });
+            await seedMessage(db, update(2, 'second seed'));
             const append = sessions.append.bind(sessions);
             let count = 0;
             sessions!.append = async (key, event) => {
@@ -3698,7 +3668,7 @@ test.skipIf(!databaseUrl)(
     async () => {
         const app = await appFixture({}, 20_000);
         try {
-            const { db, faux, processUpdate, resetChats, settings, sessions } = app;
+            const { db, faux, processUpdate, actions, settings, sessions } = app;
             function topic(id: number, text: string, topicId: number): Update {
                 return {
                     update_id: id,
@@ -3725,9 +3695,7 @@ test.skipIf(!databaseUrl)(
                 false,
             );
             await settings.setOption({ scope: 'global' }, 'ai.contextRotationPercent', 10);
-            await processUpdate(topic(5, 'other topic secret', 2), {
-                deferReply: true,
-            });
+            await seedMessage(db, topic(5, 'other topic secret', 2));
             let context = '';
             faux.setResponses([
                 (input) => {
@@ -3744,8 +3712,13 @@ test.skipIf(!databaseUrl)(
             expect(context).toContain('slusha grow');
             expect(context).toContain('old boundary');
             expect(context).not.toContain('other topic secret');
+            await actions.shell(
+                { chatId: group.id, topicId: 1 },
+                { command: 'echo hello > ~/file' },
+            );
+            expect(await db.select().from(workspaces)).toHaveLength(1);
             await processUpdate(topic(7, '/lobotomy confirm', 1));
-            expect(resetChats).toEqual([group.id]);
+            expect(await db.select().from(workspaces)).toHaveLength(0);
             let otherContext = '';
             faux.setResponses([
                 (input) => {
@@ -3875,7 +3848,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)('linked channel comments inherit the stored parent scope', async () => {
-    await withApp(async ({ actions, db, processUpdate }) => {
+    await withApp(async ({ actions, db }) => {
         const root = {
             ...message(300, 'missing channel post', group),
             is_automatic_forward: true as const,
@@ -3889,10 +3862,7 @@ test.skipIf(!databaseUrl)('linked channel comments inherit the stored parent sco
         };
 
         async function send(item: NonNullable<Update['message']>) {
-            await processUpdate(
-                { update_id: item.message_id, message: item },
-                { deferReply: true },
-            );
+            await seedMessage(db, { update_id: item.message_id, message: item });
         }
 
         await send(direct);
@@ -3988,7 +3958,7 @@ test.skipIf(!databaseUrl)('linked channel comments inherit the stored parent sco
 test.skipIf(!databaseUrl)(
     'group metadata is fetched as a regular member and cached independently of the prompt',
     async () => {
-        await withApp(async ({ db, faux, processUpdate, restart, telegram }) => {
+        await withApp(async ({ db, faux, processUpdate, reopen, telegram }) => {
             const discussion = {
                 ...group,
                 title: 'Release discussion',
@@ -4082,7 +4052,7 @@ test.skipIf(!databaseUrl)(
             expect(prompt).toContain('Official project updates');
             expect(prompt).not.toContain('PrivateInvite');
             expect(prompt).not.toContain('DoNotExposeFileId');
-            restart();
+            await reopen();
             expect(await replyPrompt(102)).toBe(prompt);
             expect(requested).toEqual([discussion.id, channel.id]);
 
@@ -4221,7 +4191,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)('advertises js-exec only when the chat can use it', async () => {
-    await withApp(async ({ settings, processUpdate, faux }) => {
+    await withApp(async ({ actions, settings, processUpdate, faux }) => {
         const chat = { scope: 'chat', chatId: privateChat.id } as const;
         async function promptFor(messageId: number) {
             let prompt: string | undefined;
@@ -4243,9 +4213,12 @@ test.skipIf(!databaseUrl)('advertises js-exec only when the chat can use it', as
         expect(enabled).toContain("js-exec -c '<code>'");
         expect(enabled).toContain('parsing or transforming JSON');
         expect(enabled).toContain('use codemode directly');
-
+        const key = { chatId: privateChat.id, topicId: 0 };
+        const command = "js-exec -c 'console.log(21 * 2)'";
+        expect(await actions.shell(key, { command })).toContain('42');
         await settings.setOption(chat, 'shellEnabled', false);
         expect(await promptFor(102)).not.toContain('js-exec');
+        expect(actions.shell(key, { command })).rejects.toThrow('Shell is disabled');
     });
 });
 
@@ -4427,7 +4400,7 @@ test.skipIf(!databaseUrl)(
 test.skipIf(!databaseUrl)(
     'history follows a corroborated reply branch across a much later reply',
     async () => {
-        await withApp(async ({ actions, faux, processUpdate, restart }) => {
+        await withApp(async ({ db, actions, faux, processUpdate, reopen }) => {
             const bob = { id: 43, is_bot: false, first_name: 'Bob' };
             const charlie = { id: 44, is_bot: false, first_name: 'Charlie' };
             const now = Math.floor(Date.now() / 1000);
@@ -4466,12 +4439,9 @@ test.skipIf(!databaseUrl)(
                     reply_to_message: orphan,
                 },
             ]) {
-                await processUpdate(
-                    { update_id: item.message_id, message: item },
-                    { deferReply: true },
-                );
+                await seedMessage(db, { update_id: item.message_id, message: item });
             }
-            restart();
+            await reopen();
 
             let result = '';
             faux.setResponses([
@@ -4526,7 +4496,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)('history does not infer a reply branch from timing alone', async () => {
-    await withApp(async ({ actions, db, processUpdate }) => {
+    await withApp(async ({ actions, db }) => {
         const bob = { id: 43, is_bot: false, first_name: 'Bob' };
         const charlie = { id: 44, is_bot: false, first_name: 'Charlie' };
         const base = Math.floor(Date.now() / 1000) - 3_600;
@@ -4596,10 +4566,7 @@ test.skipIf(!databaseUrl)('history does not infer a reply branch from timing alo
                 });
             }
             for (const item of items) {
-                await processUpdate(
-                    { update_id: item.message_id, message: item },
-                    { deferReply: true },
-                );
+                await seedMessage(db, { update_id: item.message_id, message: item });
             }
             if (scenario === 'hidden lead') {
                 await db

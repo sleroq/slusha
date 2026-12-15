@@ -1,9 +1,8 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { Usage } from '@earendil-works/pi-ai';
 import type { UsageState } from '@earendil-works/pi-durable';
-import type { AgentKey } from '../agent';
 import type { Db } from '../db/client';
-import { chatCosts, chats, conversations, events, usage } from '../db/schema';
+import { chatCosts, chats, events, usage } from '../db/schema';
 import { findBusinessChat, isBusinessChatId } from './business';
 
 export type BudgetLimits = { user?: number; chat?: number };
@@ -14,7 +13,7 @@ function weekStart(now = new Date()) {
     return day.toISOString().slice(0, 10);
 }
 
-function totals(state: UsageState) {
+export function totals(state: UsageState) {
     const result = { input: 0, output: 0, cacheRead: 0, costUsd: 0 };
     for (const counter of [...Object.values(state.models), ...Object.values(state.tools)]) {
         result.input += counter.input;
@@ -25,22 +24,30 @@ function totals(state: UsageState) {
     return result;
 }
 
-function forConversation(key: AgentKey) {
-    return and(eq(conversations.chatId, key.chatId), eq(conversations.topicId, key.topicId));
+async function chatAccount(db: Db, chatId: number) {
+    if (!isBusinessChatId(chatId)) return chatId;
+    const business = await findBusinessChat(db, chatId);
+    if (!business) throw new Error('Missing business chat for usage accounting');
+    return business.ownerChatId;
 }
 
-async function addUsage(
+export async function usageAccount(db: Db, chatId: number, userId: number) {
+    const accountChatId = await chatAccount(db, chatId);
+    return { userId, chatId, accountChatId, week: weekStart() };
+}
+
+export async function addUsage(
     db: Pick<Db, 'insert'>,
-    userId: number,
-    accountChatId: number,
-    week: string,
-    delta: Pick<typeof usage.$inferInsert, 'inputTokens' | 'outputTokens' | 'cacheReadTokens'>,
+    account: Awaited<ReturnType<typeof usageAccount>>,
+    delta: { inputTokens: number; outputTokens: number; cacheReadTokens: number; costUsd: number },
 ) {
+    const { userId, chatId, accountChatId, week } = account;
+    const { costUsd, ...tokens } = delta;
     await db
         .insert(usage)
         .values([
-            { accountType: 'user', accountId: userId, weekStart: week, ...delta },
-            { accountType: 'chat', accountId: accountChatId, weekStart: week, ...delta },
+            { accountType: 'user', accountId: userId, weekStart: week, ...tokens },
+            { accountType: 'chat', accountId: accountChatId, weekStart: week, ...tokens },
         ])
         .onConflictDoUpdate({
             target: [usage.accountType, usage.accountId, usage.weekStart],
@@ -50,9 +57,8 @@ async function addUsage(
                 cacheReadTokens: sql`${usage.cacheReadTokens} + ${delta.cacheReadTokens}`,
             },
         });
-}
 
-async function addChatCost(db: Pick<Db, 'insert'>, chatId: number, week: string, costUsd: number) {
+    // Attribute cost to the originating chat, not the owner of a shared budget.
     if (chatId === 0 || costUsd <= 0) return;
     await db
         .insert(chatCosts)
@@ -111,15 +117,8 @@ export function createBudgets(db: Db, limits: BudgetLimits) {
         return Math.max(0, (100 * (limit - spent)) / limit);
     }
 
-    async function chatAccount(chatId: number) {
-        if (!isBusinessChatId(chatId)) return chatId;
-        const business = await findBusinessChat(db, chatId);
-        if (!business) throw new Error('Missing business chat for usage accounting');
-        return business.ownerChatId;
-    }
-
     async function status(chatId: number, userId: number) {
-        const accountId = limits.chat === undefined ? chatId : await chatAccount(chatId);
+        const accountId = limits.chat === undefined ? chatId : await chatAccount(db, chatId);
         const [user, chat] = await Promise.all([
             remaining('user', userId, limits.user),
             remaining('chat', accountId, limits.chat),
@@ -132,85 +131,6 @@ export function createBudgets(db: Db, limits: BudgetLimits) {
         return result.user !== 0 && result.chat !== 0;
     }
 
-    async function reconcile(key: AgentKey, state: UsageState) {
-        const total = totals(state);
-        const [conversation] = await db
-            .select()
-            .from(conversations)
-            .where(forConversation(key))
-            .limit(1);
-        if (!conversation) throw new Error('Missing conversation for usage accounting');
-        const nextInput = Math.min(conversation.accountedInput, total.input);
-        const nextOutput = Math.min(conversation.accountedOutput, total.output);
-        const nextCacheRead = Math.min(conversation.accountedCacheRead, total.cacheRead);
-        const nextCostUsd = Math.min(conversation.accountedCostUsd ?? total.costUsd, total.costUsd);
-        if (
-            nextInput === conversation.accountedInput &&
-            nextOutput === conversation.accountedOutput &&
-            nextCacheRead === conversation.accountedCacheRead &&
-            nextCostUsd === conversation.accountedCostUsd
-        ) {
-            return;
-        }
-        await db
-            .update(conversations)
-            .set({
-                accountedInput: nextInput,
-                accountedOutput: nextOutput,
-                accountedCacheRead: nextCacheRead,
-                accountedCostUsd: nextCostUsd,
-            })
-            .where(forConversation(key));
-    }
-
-    async function setPending(key: AgentKey, pendingRunEventId: number | null) {
-        await db.update(conversations).set({ pendingRunEventId }).where(forConversation(key));
-    }
-
-    async function record(
-        key: AgentKey,
-        userId: number,
-        eventId: number,
-        state: UsageState,
-        advanceContext = true,
-    ) {
-        const total = totals(state);
-        const accountChatId = await chatAccount(key.chatId);
-        const week = weekStart();
-        await db.transaction(async (tx) => {
-            const [conversation] = await tx
-                .select()
-                .from(conversations)
-                .where(forConversation(key))
-                .limit(1);
-            if (!conversation) throw new Error('Missing conversation for usage accounting');
-
-            const delta = {
-                inputTokens: Math.max(0, total.input - conversation.accountedInput),
-                outputTokens: Math.max(0, total.output - conversation.accountedOutput),
-                cacheReadTokens: Math.max(0, total.cacheRead - conversation.accountedCacheRead),
-            };
-            await addUsage(tx, userId, accountChatId, week, delta);
-            // Attribute cost to the originating chat, not the owner of a shared budget.
-            const costDelta = total.costUsd - (conversation.accountedCostUsd ?? total.costUsd);
-            await addChatCost(tx, key.chatId, week, costDelta);
-
-            await tx
-                .update(conversations)
-                .set({
-                    contextEventId: advanceContext
-                        ? Math.max(conversation.contextEventId, eventId)
-                        : conversation.contextEventId,
-                    pendingRunEventId: null,
-                    accountedInput: total.input,
-                    accountedOutput: total.output,
-                    accountedCacheRead: total.cacheRead,
-                    accountedCostUsd: total.costUsd,
-                })
-                .where(forConversation(key));
-        });
-    }
-
     async function recordStandalone(
         chatId: number,
         userId: number,
@@ -218,27 +138,17 @@ export function createBudgets(db: Db, limits: BudgetLimits) {
             cost?: Pick<Usage['cost'], 'total'>;
         },
     ) {
-        const accountChatId = await chatAccount(chatId);
-        const week = weekStart();
-        const delta = {
-            inputTokens: tokens.input,
-            outputTokens: tokens.output,
-            cacheReadTokens: tokens.cacheRead,
-        };
-        await db.transaction(async (tx) => {
-            await addUsage(tx, userId, accountChatId, week, delta);
-            await addChatCost(tx, chatId, week, tokens.cost?.total ?? 0);
-        });
+        const account = await usageAccount(db, chatId, userId);
+        await db.transaction((tx) =>
+            addUsage(tx, account, {
+                inputTokens: tokens.input,
+                outputTokens: tokens.output,
+                cacheReadTokens: tokens.cacheRead,
+                costUsd: tokens.cost?.total ?? 0,
+            }),
+        );
     }
 
-    return {
-        permits,
-        reconcile,
-        start: setPending,
-        abandon: (key: AgentKey) => setPending(key, null),
-        record,
-        recordStandalone,
-        status,
-    };
+    return { permits, recordStandalone, status };
 }
 export type Budgets = ReturnType<typeof createBudgets>;

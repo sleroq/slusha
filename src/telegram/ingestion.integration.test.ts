@@ -136,7 +136,6 @@ test.skipIf(!databaseUrl)(
             );
 
             const recovered: number[] = [];
-            const deferredReplies: boolean[] = [];
             let resumeOffset: number | undefined;
             let resumeAllowedUpdates: string[] | undefined;
             ingestion = createIngestion({
@@ -151,9 +150,8 @@ test.skipIf(!databaseUrl)(
                         return [];
                     },
                 },
-                async processUpdate(update, context) {
+                async processUpdate(update) {
                     recovered.push(update.update_id);
-                    deferredReplies.push(context.deferReply);
                 },
             });
             await ingestion.start();
@@ -181,8 +179,6 @@ test.skipIf(!databaseUrl)(
                 'deleted_business_messages',
             ]);
             expect(recovered).toEqual([1, 2, 4]);
-            // The unsupported document still carries context and can close a burst.
-            expect(deferredReplies).toEqual([true, true, false]);
             await ingestion.stop();
         } finally {
             gate.resolve();
@@ -534,7 +530,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
-    'isolates business message lanes from direct chats and coalesces same-sender bursts',
+    'processes business messages in order while the direct chat is blocked',
     async () => {
         if (!databaseUrl) throw new Error('TELEGRAM_TEST_DATABASE_URL is required');
         const sql = postgres(databaseUrl, { max: 1 });
@@ -544,7 +540,7 @@ test.skipIf(!databaseUrl)(
         url.searchParams.set('options', `-c search_path=${schema}`);
         const { db, close } = createDb(url.toString());
         const gate = deferred();
-        const seen: { id: number; deferReply: boolean }[] = [];
+        const seen: number[] = [];
         let ingestion: ReturnType<typeof createIngestion> | undefined;
 
         try {
@@ -607,23 +603,18 @@ test.skipIf(!databaseUrl)(
                         return [];
                     },
                 },
-                async processUpdate(update, context) {
+                async processUpdate(update) {
                     if (update.update_id === 1) await gate.promise;
-                    seen.push({ id: update.update_id, deferReply: context.deferReply });
+                    seen.push(update.update_id);
                 },
             });
 
             await ingestion.start();
-            await until(() => seen.some((entry) => entry.id === 4));
-            // Business lane ran while regular DM chat 10 was still blocked on gate.
-            expect(seen).toEqual([
-                { id: 2, deferReply: true },
-                { id: 3, deferReply: false },
-                { id: 4, deferReply: false },
-            ]);
+            await until(() => seen.includes(4));
+            expect(seen).toEqual([2, 3, 4]);
 
             gate.resolve();
-            await until(() => seen.some((entry) => entry.id === 1));
+            await until(() => seen.includes(1));
             await ingestion.stop();
         } finally {
             gate.resolve();
@@ -636,7 +627,7 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
-    'debounces across polls and isolates forum topics and private trace',
+    'preserves private chat order across polls and isolates forum topics and private trace',
     async () => {
         if (!databaseUrl) throw new Error('TELEGRAM_TEST_DATABASE_URL is required');
         const sql = postgres(databaseUrl, { max: 1 });
@@ -647,7 +638,7 @@ test.skipIf(!databaseUrl)(
         url.searchParams.set('options', `-c search_path=${schema}`);
         const { db, close } = createDb(url.toString());
         const gate = deferred();
-        const seen: { id: number; defer: boolean }[] = [];
+        const seen: number[] = [];
         let ingestion: ReturnType<typeof createIngestion> | undefined;
         try {
             await sql.unsafe(
@@ -678,30 +669,26 @@ test.skipIf(!databaseUrl)(
                 api: {
                     async getUpdates(_options, signal) {
                         poll++;
-                        if (poll === 1) return [message(1, 10), topic(3, 11), topic(4, 12)];
-                        if (poll === 2) {
-                            await Bun.sleep(100);
-                            return [message(2, 10), trace];
-                        }
+                        if (poll === 1) return [message(1, 10), topic(2, 11)];
+                        if (poll === 2) return [message(3, 10), topic(4, 12), trace];
                         await new Promise<void>((resolve) =>
                             signal?.addEventListener('abort', () => resolve(), { once: true }),
                         );
                         return [];
                     },
                 },
-                async processUpdate(update, context) {
-                    seen.push({ id: update.update_id, defer: context.deferReply });
-                    if (update.update_id === 3) await gate.promise;
+                async processUpdate(update) {
+                    seen.push(update.update_id);
+                    if (update.update_id === 1 || update.update_id === 2) await gate.promise;
                 },
             });
 
             await ingestion.start();
-            await until(() => [2, 4, 5].every((id) => seen.some((entry) => entry.id === id)));
-            expect(seen.find((entry) => entry.id === 1)?.defer).toBe(true);
-            expect(seen.find((entry) => entry.id === 2)?.defer).toBe(false);
-            expect(seen.findIndex((entry) => entry.id === 5)).toBeLessThan(
-                seen.findIndex((entry) => entry.id === 1),
-            );
+            await until(() => [1, 2, 4, 5].every((id) => seen.includes(id)));
+            expect(seen).not.toContain(3);
+            gate.resolve();
+            await until(() => seen.includes(3));
+            expect(seen.filter((id) => id === 1 || id === 3)).toEqual([1, 3]);
         } finally {
             gate.resolve();
             await ingestion?.stop();

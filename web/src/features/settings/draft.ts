@@ -269,5 +269,3 @@ export function createSettingsDraft() {
         },
     };
 }
-
-export type SettingsDraft = ReturnType<typeof createSettingsDraft>;

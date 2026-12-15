@@ -23,6 +23,7 @@ import {
 import { createAgentSessions } from '../agent';
 import { loadBundledSkills } from '../agent/skills';
 import { createBudgets } from '../bot/budget';
+import { createRuns } from '../bot/runs';
 import { createDb } from '../db/client';
 import { createConfigHandler, createSettings } from './index';
 
@@ -77,18 +78,19 @@ test.skipIf(!databaseUrl)(
                     (-1, 7, 'message', '{}', '2026-01-01T11:00:00Z')`,
             );
             await sql.unsafe(
-                `INSERT INTO ${schema}.conversations (chat_id, session_id, accounted_cost_usd)
-                 VALUES (-1, '-1_0', NULL)`,
+                `INSERT INTO ${schema}.conversations (chat_id, accounted_cost_usd)
+                 VALUES (-1, NULL)`,
             );
             const budgets = createBudgets(db, {});
+            const runs = createRuns(db);
             const usage = fauxAssistantMessage('').usage;
             const state = { models: { model: usage }, tools: {} };
             const key = { chatId: -1, topicId: 0 };
             usage.cost.total = 2;
-            await budgets.reconcile(key, state);
+            await runs.reconcile(key, state);
             usage.cost.total = 2.125;
-            await budgets.record(key, 42, 1, state);
-            await budgets.record(key, 42, 1, state);
+            await runs.record(key, 42, 1, state);
+            await runs.record(key, 42, 1, state);
             await budgets.recordStandalone(-1, 42, {
                 ...usage,
                 cost: { total: 0.0625 },
@@ -863,7 +865,9 @@ test.skipIf(!databaseUrl)(
             });
             expect(chatConfig.status).toBe(200);
             const chatFields = configResponseSchema.parse(await chatConfig.json()).fields;
-            expect(chatFields.find((field) => field.key === 'randomReplyProbability')).toMatchObject({
+            expect(
+                chatFields.find((field) => field.key === 'randomReplyProbability'),
+            ).toMatchObject({
                 kind: 'range',
                 min: 0,
                 max: 5,

@@ -127,6 +127,13 @@
             "when": 1740000000017,
             "tag": "0017_pending_chat_replies",
             "breakpoints": true
+        },
+        {
+            "idx": 18,
+            "version": "7",
+            "when": 1740000000018,
+            "tag": "0018_drop_conversation_session_id",
+            "breakpoints": true
         }
     ]
 }

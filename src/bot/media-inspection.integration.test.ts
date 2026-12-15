@@ -167,9 +167,7 @@ test.skipIf(!databaseUrl)(
                     occurredAt: new Date(),
                 })
                 .returning();
-            await db
-                .insert(conversations)
-                .values({ chatId: -1, sessionId: 'test', pendingRunEventId: pending!.id });
+            await db.insert(conversations).values({ chatId: -1, pendingRunEventId: pending!.id });
 
             let downloads = 0;
             const previews = createTelegramPreviews({
