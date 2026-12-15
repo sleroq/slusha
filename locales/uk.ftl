@@ -1,146 +1,92 @@
-# Start message
-start-msg = Привіт! Я Слюша, бот-геній.
+admin-only = Ця команда лише для адміністраторів чату.
+settings-button = Налаштування
+optout-done = Ви вимкнули надсилання ваших нових повідомлень ШІ у цьому чаті.
+optin-done = Ви знову увімкнули обробку ваших повідомлень у цьому чаті.
+budget-not-configured = без ліміту
+budget-status = Залишок тижневого ліміту:
+    Ви: { $user }
+    Чат: { $chat }
+budget-user-exhausted = Ваш тижневий ліміт вичерпано. Перевірте статус через /budget.
+budget-chat-exhausted = Тижневий ліміт цього чату вичерпано. Перевірте статус через /budget.
+character-unavailable = Вибір персонажа недоступний.
+character-none-found = Персонажів не знайдено.
+character-search-error = Не вдалося виконати пошук на Chub.ai.
+character-default-active = Активний персонаж за замовчуванням.
+character-set-usage = Використовуйте /character set <id>.
+character-selected = Обрано персонажа: { $name }
+character-select-error = Не вдалося обрати цього персонажа.
+character-current = Персонаж: { $name }
+    Знайдіть персонажа на Chub.ai.
+character-search-button = Пошук
+character-return-default = Повернути за замовчуванням
+character-restore-button = Повернути { $name }
+character-inline-help-title = Відкрийте пошук персонажа з чату
+character-inline-help-text = Використовуйте /character для пошуку.
+character-inline-header-title = Пошук на Chub.ai
+character-inline-header-text = Пошук персонажів на Chub.ai. Додайте /nsfw, щоб увімкнути NSFW.
+character-inline-header-desc = Додайте /nsfw для NSFW-результатів
+character-inline-error-title = Помилка пошуку
+character-inline-empty-title = Нічого не знайдено
+character-inline-empty-text = Спробуйте інший запит.
+character-set-button = Обрати персонажа
+character-invalid-action = Недійсна дія.
+character-chat-not-found = Чат не знайдено.
+character-admin-only = Змінювати персонажа можуть лише адміністратори чату.
+character-default-selected = Обрано персонажа за замовчуванням.
+character-user-restored-default = { $user } повернув(ла) персонажа за замовчуванням.
+character-user-selected = { $user } обрав(ла) { $name }.
+character-change-failed = Не вдалося змінити персонажа.
+language-usage = Використовуйте /language ru, en, uk, pt, hi або id.
+language-set = Мова: { $locale }
+shell-admin-only = Змінювати налаштування shell можуть лише адміністратори Слюші.
+shell-usage = Використовуйте /shell on або /shell off.
+shell-set = Shell: { $mode }.
+hatemode-on = Хейтмод увімкнено.
+hatemode-off = Хейтмод вимкнено.
+lobotomy-confirm = Надішліть /lobotomy confirm, щоб скинути сесію та видалити файли чату.
+lobotomy-reset-failed = Не вдалося видалити файли чату; сесію не скинуто.
+session-reset = Сесію скинуто.
+reply-failed = Не вдалося згенерувати відповідь. Спробуйте ще раз.
+reply-training-denied = OpenCode Go заблокував цю модель, тому що вона навчається на даних запитів. Виберіть у налаштуваннях модель без позначки про навчання.
+trace-usage = Надішліть /trace у відповідь на одне з моїх повідомлень.
+trace-missing = Для цієї відповіді трасування не записано.
+trace-unavailable = Посилання на Langfuse зараз недоступне.
+trace-pending = Чекаю, поки трасування з’явиться в Langfuse…
+trace-timeout = Трасування ще не з’явилося в Langfuse. Спробуйте /trace пізніше.
+help = Команди:
+    /start — привітання та налаштування (у приватному чаті)
+    /help — показати цю довідку
+    /character — переглянути, знайти або змінити персонажа
+    /budget — перевірити залишок тижневого ліміту
+    /optout — не надсилати ваші нові повідомлення ШІ у цьому чаті
+    /optin — знову дозволити обробку ваших повідомлень
 
-# Admin commands
-admin-only = Ця команда тільки для адміністраторів чату
-history-cleared = Історія очищена
-model-current = { $model }
-model-reset = Модель скинута
-model-set = Модель встановлена на { $model }
-probability-updated = Ймовірність випадкових відповідей оновлена
-probability-set = Нова ймовірність відповіді: { $probability }%
+    Для адміністраторів:
+    /language <ru|en|uk|pt|hi|id> — мова чату
+    /hatemode — перемкнути хейтмод
+    /shell <on|off> — увімкнути або вимкнути shell (лише для адміністраторів Слюші)
+    /forget — почати контекст розмови з нуля
+    /lobotomy confirm — скинути контекст і видалити файли чату
+business-connected = Слюша підключена до вашого акаунта Telegram Business і відповідатиме від вашого імені у вибраних чатах.
 
-# Context commands
-context-help = Передай кількість повідомлень, яку я буду пам'ятати - `/context 16`
-    Маленькі значення дають більш точні відповіді, великі значення покращують пам'ять. Максимум 200.
-    Поточне значення - { $currentValue }. Передай `default` щоб повернути кількість повідомлень за замовчуванням (зараз { $defaultValue }, але може змінюватися з оновленнями)
-context-admin-only = Ця команда тільки для адміністраторів чату
-context-default-set = Кількість повідомлень встановлена на значення за замовчуванням ({ $defaultValue })
-context-invalid-number = Не зрозуміла кількість повідомлень
-context-out-of-range = Кількість повідомлень повинна бути від 1 до 200
-context-set = Кількість повідомлень встановлена на { $count }
+    Що ми зберігаємо і навіщо:
+    • Повідомлення, редагування та метадані вкладень у цих чатах зберігаються в базі Слюші, щоб підтримувати контекст діалогу, шукати в історії та виконувати нагадування.
+    • Кожен чат має власну ізольовану сесію та файловий простір (файли й нотатки на кшталт ~/memory.md); застосовуються ваші налаштування з приватного чату зі Слюшею (модель, промпт, персонаж, мова).
+    • Повідомлення передаються налаштованому ШІ-провайдеру для генерації відповідей.
+    • Видалені повідомлення прибираються з активного контексту та збереженої історії.
+    • Надсилання трейсів до Langfuse для бізнес-чатів вимкнено — ці переписки не потрапляють до Langfuse.
 
-# Random command
-random-help = Вкажи число від 0 до 50, щоб налаштувати частоту випадкових відповідей: `/random <number>`
-    Зараз встановлено `{ $currentValue }`%
-    `/random default` - поставити значення за замовчуванням
-random-admin-only = Ця команда тільки для адміністраторів чату
-random-updated = Шанс випадкових відповідей оновлений
-random-parse-error = Не розпарилося число. Спробуй знову
-random-set = Нова ймовірність відповіді: { $probability }%
+    Ви можете обмежити список чатів або відключити бота в будь-який момент у Налаштуваннях Telegram → Telegram для бізнесу → Чат-боти.
+business-connected-no-reply = Слюша підключена до вашого акаунта Telegram Business, але дозвіл відповідати зараз вимкнено, тож бот не відповідатиме, доки ви не дозволите відповіді.
 
-# Notes command
-summary-disabled = Самарі та довготривала памʼять тимчасово вимкнені.
+    Що ми зберігаємо і навіщо:
+    • Повідомлення, редагування та метадані вкладень у вибраних чатах зберігаються в базі Слюші, щоб підтримувати контекст діалогу, шукати в історії та виконувати нагадування.
+    • Кожен чат має власну ізольовану сесію та файловий простір (файли й нотатки на кшталт ~/memory.md); застосовуються ваші налаштування з приватного чату зі Слюшею (модель, промпт, персонаж, мова).
+    • Під час відповідей повідомлення передаються налаштованому ШІ-провайдеру.
+    • Видалені повідомлення прибираються з активного контексту та збереженої історії.
+    • Надсилання трейсів до Langfuse для бізнес-чатів вимкнено — ці переписки не потрапляють до Langfuse.
 
-# Hate mode
-hate-mode-status = хейт тепер { $status }
-hate-mode-admin-only = Ця команда тільки для адміністраторів чату
-hate-mode-msg = Ця команда тільки для адміністраторів чату
-    Але якщо що, хейт зараз { $status }
-
-# Character commands
-character-search-help = Ткни на кнопку пошуку щоб знайти персонажа, не потрібно вводити в команду
-
-character-current = Поточний персонаж: { $name }.
-character-search-error = Помилка при пошуку персонажа, спробуйте ще раз
-character-search-no-results = Нічого не знайдено
-character-search-results = Персонажі звідси: https://venus.chub.ai/characters
-character-rate-limit = Занадто часто
-character-invalid-chat-id = Invalid chat id
-character-not-member = You are not a member of this chat
-character-already-set = Слюша вже стоїть
-character-set = Встановлена Слюша
-character-invalid-id = Invalid character id
-character-already-exists = Цей персонаж вже встановлений
-character-not-found = Could not get character
-character-download-error = Помилка при завантаженні персонажа. Спробуйте знову
-character-names-help = Напиши варіанти імені "{ $characterName }", які користувачі можуть використовувати як звернення до цього персонажа. Варіанти повинні бути українською, англійською, зменшувально-пестливими та очевидними схожими формами.
-    Приклад: ім'я "Cute Slusha". Варіанти: ["Cute Slusha", "Slusha", "Слюша", "слюшаня", "слюшка", "шлюша", "слюш"]
-    Приклад: ім'я "Георгій". Варіанти: ["Георгій", "Georgie", "George", "Geordie", "Geo", "Єгор", "Герасим", "Жора", "Жорка", "Жорочка", "Гоша", "Гошенька", "Гера", "Герочка", "Гога"]
-character-names-error = Помилка при отриманні імен для персонажа. Спробуйте знову
-character-names-set = Помилка при встановленні імен для персонажа. Спробуйте знову
-character-set-success = { $userName } встановив персонажа { $characterName }.
-    Імена в чаті: { $names }
-    
-    Може мати сенс стерти пам'ять (/lobotomy), якщо це заважає новому персонажу.
-
-# Opt-out commands
-opt-out-users-list = \n\n Користувачі, яких не бачить слюша:\n
-
-opt-out-confirm = <b>Слюша більше не буде бачити твої повідомлення в цьому чаті.</b>
-<span class="tg-spoiler">за винятком прямого відповіді іншого користувача на твоє повідомлення з згадуванням слюші</span>
-opt-out-button-return = Повернутися
-opt-out-not-your-button = Не твоя кнопка
-opt-out-status = Ура, Слюша { $verb } бачить твої повідомлення
-
-# Language commands
-language-specify-locale = Вкажи локаль
-language-invalid-locale = Невірна локаль
-language-already-set = Вже встановлено
-language-language-set = Мову встановлено
-
-# API errors
-api-rate-limit = Рейтлімітю тебе
-api-provider-block = API провайдер забороняє тобі відповідати. Можливо це через персонажа: { $reason }
-
-# Private chat context
-private-chat-context = \n\nОсобистый чат з { $userName } (@{ $userName })
-
-# Status words
-enabled = увімкнено
-disabled = вимкнено
-
-# Character names
-slusha-name = Слюша
-search = Пошук
-
-# Character commands
-character-return-slusha = Повернути Слюшу
-character-names-in-chat = Імена в чаті: { $names }
-character-find-from-chub = Знайдіть персонажа з Chub.ai щоб встановити його в чат
-character-no-search = Немає пошуку
-character-search-not-allowed = Так просто шукати не можна, використовуй команду /character
-character-open-search = Відкрий пошук через команду /character
-character-search-title = Пошук за ім'ям персонажа в Chub.ai
-character-search-error = Помилка при пошуку персонажа, спробуйте ще раз
-character-search-error-text = Помилка при пошуку персонажа
-character-nsfw-hint = Підказка: додай /nsfw до запиту, щоб включити nsfw результати
-character-source-link = Персонажі звідси: https://venus.chub.ai/characters
-character-nothing-found = Нічого не знайдено
-character-try-different-search = Спробуйте шукати щось інше
-character-set = Встановити
-character-next-page = Наступна сторінка
-character-click-next-page = клікай щоб відкрити наступну сторінку
-character-search-next-page = Пошук - Наступна сторінка
-character-invalid-chat-id = Invalid chat id
-character-not-member = You are not a member of this chat
-character-already-set = Слюша вже стоїть
-character-return-character = Повернути { $name }
-character-set-slusha = Встановлена Слюша
-character-user-returned-slusha = { $userName } повернув Слюшу
-character-downloading = Завантажую...
-character-set-again = Встановити повторно
-character-set-success = { $userName } встановив персонажа { $characterName }.
-    Імена в чаті: { $names }
-    
-    Може мати сенс стерти пам'ять (/lobotomy), якщо це заважає новому персонажу.
-character-set-to = Character is set to { $name }
-
-# Opt-out commands
-opt-out-users-list = \n\n Користувачі, яких не бачить слюша:\n
-opt-out-confirm = <b>Слюша більше не буде бачити твої повідомлення в цьому чаті.</b>
-<span class="tg-spoiler">за винятком прямого відповіді іншого користувача на твоє повідомлення з згадуванням слюші</span>
-opt-out-button-return = Повернутися
-opt-out-not-your-button = Не твоя кнопка
-opt-out-status = Ура, Слюша { $verb } бачить твої повідомлення
-again = знову
-already = вже
-
-# Nepons
-nepon-1 = не зрозуміло..
-nepon-2 = не хочу відповідати зараз щось
-nepon-3 = подумаю, може потім тобі скажу
-nepon-4 = Щось не зрозуміло жорсткий, спробуй пізніше
-nepon-5 = відпочиваю, спробуй пізніше
-
-# Usage window
+    Змінити права, обмежити чати або відключити бота можна в будь-який момент у Налаштуваннях Telegram → Telegram для бізнесу → Чат-боти.
+business-reply-enabled = Дозвіл відповідати увімкнено. Слюша відповідатиме від вашого імені у вибраних чатах Telegram Business.
+business-reply-disabled = Дозвіл відповідати вимкнено. Слюша не відповідатиме у ваших чатах Telegram Business, доки ви знову не увімкнете його.
+business-disconnected = Слюша відключена від вашого акаунта Telegram Business і більше не відповідатиме від вашого імені.

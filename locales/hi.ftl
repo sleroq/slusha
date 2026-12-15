@@ -1,146 +1,92 @@
-# Start message
-start-msg = नमस्ते! मैं स्लूशा हूं, एक स्मार्ट बॉट।
+admin-only = यह कमांड केवल चैट एडमिन के लिए है।
+settings-button = सेटिंग्स
+optout-done = आपने इस चैट में अपने नए संदेश AI को भेजना बंद कर दिया है।
+optin-done = आपने इस चैट में अपने संदेश फिर से चालू कर दिए हैं।
+budget-not-configured = सेट नहीं है
+budget-status = साप्ताहिक बजट शेष:
+    आप: { $user }
+    चैट: { $chat }
+budget-user-exhausted = आपका साप्ताहिक बजट समाप्त हो गया है। स्थिति देखने के लिए /budget उपयोग करें।
+budget-chat-exhausted = इस चैट का साप्ताहिक बजट समाप्त हो गया है। स्थिति देखने के लिए /budget उपयोग करें।
+character-unavailable = कैरेक्टर चयन उपलब्ध नहीं है।
+character-none-found = कोई कैरेक्टर नहीं मिला।
+character-search-error = Chub.ai पर खोज नहीं हो सकी।
+character-default-active = डिफ़ॉल्ट कैरेक्टर सक्रिय है।
+character-set-usage = /character set <id> उपयोग करें।
+character-selected = कैरेक्टर चुना गया: { $name }
+character-select-error = यह कैरेक्टर नहीं चुना जा सका।
+character-current = कैरेक्टर: { $name }
+    Chub.ai पर कैरेक्टर खोजें।
+character-search-button = खोजें
+character-return-default = डिफ़ॉल्ट पर लौटें
+character-restore-button = { $name } वापस लाएं
+character-inline-help-title = किसी चैट से कैरेक्टर खोज खोलें
+character-inline-help-text = खोजने के लिए /character उपयोग करें।
+character-inline-header-title = Chub.ai पर खोजें
+character-inline-header-text = Chub.ai पर कैरेक्टर खोजें। NSFW शामिल करने के लिए /nsfw जोड़ें।
+character-inline-header-desc = NSFW परिणामों के लिए /nsfw जोड़ें
+character-inline-error-title = खोज विफल
+character-inline-empty-title = कोई कैरेक्टर नहीं मिला
+character-inline-empty-text = कोई और खोज आज़माएं।
+character-set-button = कैरेक्टर सेट करें
+character-invalid-action = अमान्य क्रिया।
+character-chat-not-found = चैट नहीं मिला।
+character-admin-only = केवल चैट एडमिन कैरेक्टर बदल सकते हैं।
+character-default-selected = डिफ़ॉल्ट कैरेक्टर चुना गया।
+character-user-restored-default = { $user } ने डिफ़ॉल्ट कैरेक्टर वापस सेट किया।
+character-user-selected = { $user } ने { $name } को चुना।
+character-change-failed = कैरेक्टर नहीं बदला जा सका।
+language-usage = /language ru, en, uk, pt, hi, या id उपयोग करें।
+language-set = भाषा: { $locale }
+shell-admin-only = केवल Slusha एडमिन shell सेटिंग बदल सकते हैं।
+shell-usage = /shell on या /shell off उपयोग करें।
+shell-set = Shell: { $mode }।
+hatemode-on = हेटमोड चालू है।
+hatemode-off = हेटमोड बंद है।
+lobotomy-confirm = सेशन रीसेट करने और चैट की फ़ाइलें हटाने के लिए /lobotomy confirm भेजें।
+lobotomy-reset-failed = चैट की फ़ाइलें नहीं हटाई जा सकीं; सेशन रीसेट नहीं हुआ।
+session-reset = सेशन रीसेट हो गया।
+reply-failed = उत्तर नहीं बन सका। कृपया फिर से प्रयास करें।
+reply-training-denied = OpenCode Go ने इस मॉडल को ब्लॉक किया क्योंकि यह अनुरोध डेटा पर प्रशिक्षण करता है। सेटिंग में ऐसा मॉडल चुनें जिस पर प्रशिक्षण का चिह्न न हो।
+trace-usage = मेरे किसी संदेश के जवाब में /trace भेजें।
+trace-missing = इस उत्तर के लिए कोई ट्रेस दर्ज नहीं हुआ।
+trace-unavailable = Langfuse लिंक अभी उपलब्ध नहीं है।
+trace-pending = Langfuse में ट्रेस आने की प्रतीक्षा है…
+trace-timeout = ट्रेस अभी तक Langfuse में नहीं आया। बाद में /trace फिर से आज़माएं।
+help = कमांड:
+    /start — अभिवादन और सेटिंग्स (निजी चैट में)
+    /help — यह सहायता दिखाएं
+    /character — कैरेक्टर देखें, खोजें या बदलें
+    /budget — शेष साप्ताहिक बजट देखें
+    /optout — इस चैट में अपने नए संदेश AI को न भेजें
+    /optin — अपने संदेश फिर से अनुमति दें
 
-# Admin commands
-admin-only = यह कमांड सिर्फ चैट एडमिन के लिए है
-history-cleared = इतिहास साफ कर दिया
-model-current = { $model }
-model-reset = मॉडल रीसेट कर दिया
-model-set = मॉडल सेट कर दिया: { $model }
-probability-updated = रैंडम रिप्लाई की प्रॉबेबिलिटी अपडेट हुई
-probability-set = नई प्रॉबेबिलिटी: { $probability }%
+    एडमिन कमांड:
+    /language <ru|en|uk|pt|hi|id> — चैट की भाषा
+    /hatemode — हेटमोड टॉगल करें
+    /shell <on|off> — shell टॉगल करें (केवल Slusha एडमिन)
+    /forget — नया संवाद संदर्भ शुरू करें
+    /lobotomy confirm — संदर्भ रीसेट करें और कार्यक्षेत्र फ़ाइलें हटाएं
+business-connected = Slusha अब आपके Telegram Business खाते से जुड़ गया है और चुने गए चैट में आपकी ओर से उत्तर देगा।
 
-# Context commands
-context-help = मुझे कितने मैसेज याद रखने हैं बताओ - `/context 16`
-    छोटी वैल्यू से ज्यादा सटीक जवाब मिलते हैं, बड़ी वैल्यू से मेमोरी बेहतर होती है। मैक्स 200।
-    अभी सेट है - { $currentValue }। डिफॉल्ट पर वापस जाने के लिए `default` लिखो (अभी { $defaultValue } है, लेकिन अपडेट हो सकता है)
-context-admin-only = यह कमांड सिर्फ चैट एडमिन के लिए है
-context-default-set = मैसेज काउंट डिफॉल्ट पर सेट कर दिया ({ $defaultValue })
-context-invalid-number = मैसेज काउंट समझ नहीं आया
-context-out-of-range = मैसेज काउंट 1 से 200 के बीच होना चाहिए
-context-set = मैसेज काउंट सेट कर दिया: { $count }
+    हम क्या और क्यों संग्रहीत करते हैं:
+    • चुने गए चैट के संदेश, संपादन और अटैचमेंट मेटाडेटा Slusha के डेटाबेस में सहेजे जाते हैं ताकि संवाद का संदर्भ बना रहे, इतिहास खोजा जा सके और रिमाइंडर चल सकें।
+    • प्रत्येक चैट का अपना अलग सत्र और सैंडबॉक्स कार्यक्षेत्र (~/memory.md जैसी फ़ाइलें और नोट्स) होता है और यह आपकी निजी चैट की सेटिंग्स (मॉडल, प्रॉम्प्ट, कैरेक्टर, भाषा) उपयोग करता है।
+    • उत्तर तैयार करने के लिए संदेश कॉन्फ़िगर किए गए AI मॉडल प्रदाता को भेजे जाते हैं।
+    • हटाए गए संदेश सक्रिय संदर्भ और सहेजे गए इतिहास से हटा दिए जाते हैं।
+    • बिज़नेस चैट के लिए ट्रेस रिपोर्टिंग (Langfuse) बंद है — ये बातचीत Langfuse को नहीं भेजी जातीं।
 
-# Random command
-random-help = रैंडम रिप्लाई कितनी बार हो उसका प्रतिशत सेट करने के लिए 0 से 50 के बीच कोई नंबर डालो: `/random <number>`
-    अभी सेट है `{ $currentValue }`%
-    `/random default` - डिफॉल्ट पर वापस सेट करो
-random-admin-only = यह कमांड सिर्फ चैट एडमिन के लिए है
-random-updated = रैंडम रिप्लाई की प्रॉबेबिलिटी अपडेट हुई
-random-parse-error = नंबर समझ नहीं आया। फिर से कोशिश करो
-random-set = नई प्रॉबेबिलिटी: { $probability }%
+    आप Telegram Settings → Telegram Business → Chatbots में कभी भी चैट सीमित कर सकते हैं या बॉट को डिस्कनेक्ट कर सकते हैं।
+business-connected-no-reply = Slusha आपके Telegram Business खाते से जुड़ गया है, लेकिन उत्तर देने की अनुमति अभी बंद है, इसलिए अनुमति चालू करने तक यह उत्तर नहीं देगा।
 
-# Notes command
-summary-disabled = सारांश और दीर्घकालिक मेमोरी अस्थायी रूप से बंद हैं।
+    हम क्या और क्यों संग्रहीत करते हैं:
+    • चुने गए चैट के संदेश, संपादन और अटैचमेंट मेटाडेटा Slusha के डेटाबेस में सहेजे जाते हैं ताकि संवाद का संदर्भ बना रहे, इतिहास खोजा जा सके और रिमाइंडर चल सकें।
+    • प्रत्येक चैट का अपना अलग सत्र और सैंडबॉक्स कार्यक्षेत्र (~/memory.md जैसी फ़ाइलें और नोट्स) होता है और यह आपकी निजी चैट की सेटिंग्स (मॉडल, प्रॉम्प्ट, कैरेक्टर, भाषा) उपयोग करता है।
+    • उत्तर देते समय संदेश कॉन्फ़िगर किए गए AI मॉडल प्रदाता को भेजे जाते हैं।
+    • हटाए गए संदेश सक्रिय संदर्भ और सहेजे गए इतिहास से हटा दिए जाते हैं।
+    • बिज़नेस चैट के लिए ट्रेस रिपोर्टिंग (Langfuse) बंद है — ये बातचीत Langfuse को नहीं भेजी जातीं।
 
-# Hate mode
-hate-mode-status = हैट मोड अब { $status } है
-hate-mode-admin-only = यह कमांड सिर्फ चैट एडमिन के लिए है
-hate-mode-msg = यह कमांड सिर्फ चैट एडमिन के लिए है
-    हालांकि कुछ भी हो, हैट मोड अभी { $status } है
-
-# Character commands
-character-search-help = कैरेक्टर खोजने के लिए सर्च बटन पर क्लिक करो, कमांड में मत लिखो
-
-character-current = अभी का कैरेक्टर: { $name }।
-character-search-error = कैरेक्टर खोजने में गड़बड़ हुई, फिर से कोशिश करो
-character-search-no-results = कुछ नहीं मिला
-character-search-results = यहां से कैरेक्टर लो: https://venus.chub.ai/characters
-character-rate-limit = बहुत बार रिक्वेस्ट भेज रहे हो
-character-invalid-chat-id = गलत चैट id
-character-not-member = तुम इस चैट के मेंबर नहीं हो
-character-already-set = स्लूशा पहले से सेट है
-character-set = स्लूशा सेट कर दी
-character-invalid-id = गलत कैरेक्टर id
-character-already-exists = यह कैरेक्टर पहले से सेट है
-character-not-found = कैरेक्टर नहीं मिला
-character-download-error = कैरेक्टर डाउनलोड करने में गड़बड़। फिर से कोशिश करो
-character-names-help = "{ $characterName }" नाम के अलग-अलग वैरिएंट लिखो, जिनसे लोग इस कैरेक्टर को बुला सकते हैं। रूसी, इंग्लिश, प्यारे और कॉमन वैरिएंट डालो।
-    जैसे: नाम "Cute Slusha". वैरिएंट: ["Cute Slusha", "Slusha", "Слюша", "слюшаня", "слюшка", "шлюша", "слюш"]
-    जैसे: नाम "Georgiy". वैरिएंट: ["Georgiy", "Georgie", "George", "Geordie", "Geo", "Егор", "Герасим", "Жора", "Жोрка", "Жорочка", "Гось", "Гошенька", "Гера", "Герочка", "Гога"]
-character-names-error = कैरेक्टर के नाम लोड करने में गड़बड़। फिर से कोशिश करो
-character-names-set = कैरेक्टर के नाम सेट करने में गड़बड़। फिर से कोशिश करो
-character-set-success = { $userName } ने { $characterName } कैरेक्टर सेट कर दिया।
-    चैट में कैरेक्टर के नाम: { $names }
-    
-    नए कैरेक्टर से कन्फ्यूजन हो तो मेमोरी साफ कर लेना (/lobotomy)।
-
-# Opt-out commands
-opt-out-users-list = लोग जिनके मैसेज स्लूशा नहीं देखता:
-
-opt-out-confirm = <b>स्लूशा अब इस चैट में तुम्हारे मैसेज नहीं देखेगा।</b>
-<span class="tg-spoiler">सिवाय जब कोई और तुम्हारे मैसेज का रिप्लाई देता हो जिसमें स्लूशा का नाम हो</span>
-opt-out-button-return = वापस लौटो
-opt-out-not-your-button = यह तुम्हारा बटन नहीं है
-opt-out-status = वाह, स्लूशा अब { $verb } तुम्हारे मैसेज देखता है
-
-# Language commands
-language-specify-locale = कोई लोकेल बताओ
-language-invalid-locale = गलत लोकेल
-language-already-set = पहले से सेट है
-language-language-set = भाषा सेट कर दी
-
-# API errors
-api-rate-limit = बहुत ज्यादा रिक्वेस्ट भेज रहे हो, रुक जाओ
-api-provider-block = API वाला तुम्हें ब्लॉक कर रहा है। शायद कैरेक्टर की वजह से: { $reason }
-
-# Private chat context
-private-chat-context = \n\n{ $userName } (@{ $userName }) के साथ प्राइवेट चैट
-
-# Status words
-enabled = ऑन
-disabled = ऑफ
-
-# Character names
-slusha-name = स्लूशा
-search = सर्च
-
-# Character commands
-character-return-slusha = स्लूशा वापस लाओ
-character-names-in-chat = चैट में कैरेक्टर के नाम: { $names }
-character-find-from-chub = Chub.ai से कोई कैरेक्टर खोजकर चैट में सेट करो
-character-no-search = कोई सर्च नहीं
-character-search-not-allowed = ऐसे सर्च नहीं कर सकते, /character कमांड इस्तेमाल करो
-character-open-search = /character कमांड से सर्च खोलो
-character-search-title = Chub.ai में कैरेक्टर नाम से सर्च करो
-character-search-error = कैरेक्टर सर्च करने में गड़बड़, फिर से कोशिश करो
-character-search-error-text = कैरेक्टर सर्च करने में गड़बड़
-character-nsfw-hint = टिप: NSFW रिजल्ट चाहिए तो क्वेरी में /nsfw जोड़ो
-character-source-link = यहां से कैरेक्टर लो: https://venus.chub.ai/characters
-character-nothing-found = कुछ नहीं मिला
-character-try-different-search = कोई और सर्च ट्राई करो
-character-set = सेट करो
-character-next-page = अगला पेज
-character-click-next-page = अगला पेज खोलने के लिए क्लिक करो
-character-search-next-page = सर्च - अगला पेज
-character-invalid-chat-id = गलत चैट id
-character-not-member = तुम इस चैट के मेंबर नहीं हो
-character-already-set = स्लूशा पहले से सेट है
-character-return-character = { $name } वापस लाओ
-character-set-slusha = स्लूशा सेट करो
-character-user-returned-slusha = { $userName } ने स्लूशा वापस ला दिया
-character-downloading = डाउनलोड हो रहा है...
-character-set-again = फिर से सेट करो
-character-set-success = { $userName } ने { $characterName } कैरेक्टर सेट कर दिया।
-    चैट में कैरेक्टर के नाम: { $names }
-    
-    नए कैरेक्टर से कन्फ्यूजन हो तो मेमोरी साफ कर लेना (/lobotomy)।
-character-set-to = कैरेक्टर सेट है: { $name }
-
-# Opt-out commands
-opt-out-users-list = \n\n लोग जिनके मैसेज स्लूशा नहीं देखता:\n
-opt-out-confirm = <b>स्लूशा अब इस चैट में तुम्हारे मैसेज नहीं देखेगा।</b>
-<span class="tg-spoiler">सिवाय जब कोई और तुम्हारे मैसेज का रिप्लाई देता हो जिसमें स्लूशा का नाम हो</span>
-opt-out-button-return = वापस लौटो
-opt-out-not-your-button = यह तुम्हारा बटन नहीं है
-opt-out-status = वाह, स्लूशा अब { $verb } तुम्हारे मैसेज देखता है
-again = फिर से
-already = पहले से
-
-# Nepons
-nepon-1 = पता नहीं..
-nepon-2 = अभी कुछ उत्तर नहीं देना
-nepon-3 = सोचूंगा, बाद में बताता हूं
-nepon-4 = कुछ पता नहीं, बाद में ट्राई करना
-nepon-5 = आराम कर रहा हूं, बाद में मिलते हैं
-
-# Usage window
+    आप Telegram Settings → Telegram Business → Chatbots में कभी भी अनुमतियाँ बदल सकते हैं, चैट सीमित कर सकते हैं या बॉट को डिस्कनेक्ट कर सकते हैं।
+business-reply-enabled = उत्तर देने की अनुमति चालू हो गई है। Slusha चुने गए Telegram Business चैट में आपकी ओर से उत्तर देगा।
+business-reply-disabled = उत्तर देने की अनुमति बंद है। जब तक आप इसे फिर से चालू नहीं करते, Slusha आपके Telegram Business चैट में उत्तर नहीं देगा।
+business-disconnected = Slusha आपके Telegram Business खाते से डिस्कनेक्ट हो गया है और अब आपकी ओर से उत्तर नहीं देगा।

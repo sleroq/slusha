@@ -1,19 +1,31 @@
-FROM denoland/deno:2.9.4 AS builder
-ENV DENO_DIR=/deno-dir
+FROM oven/bun:1.4.4 AS builder
 WORKDIR /app
-
+COPY package.json bun.lock ./
+COPY web/package.json ./web/package.json
+COPY packages/mini-app/package.json ./packages/mini-app/package.json
+RUN bun install --frozen-lockfile
 COPY . .
-RUN deno install --frozen
-RUN cd web && deno task build
-RUN deno cache --frozen --allow-import main.ts
+RUN bun run build:web
 
-FROM denoland/deno:2.9.4
-ENV DENO_DIR=/deno-dir
+FROM oven/bun:1.4.4 AS prod-deps
 WORKDIR /app
+COPY package.json bun.lock ./
+COPY web/package.json ./web/package.json
+COPY packages/mini-app/package.json ./packages/mini-app/package.json
+RUN bun install --frozen-lockfile --production
 
-RUN mkdir -p ./tmp ./log
-
-COPY --from=builder /app .
-COPY --from=builder /deno-dir /deno-dir
-
-CMD ["deno", "run", "--node-modules-dir=manual", "--allow-env", "--allow-net", "--allow-read=.", "--allow-import", "--allow-write", "--allow-sys", "--allow-ffi", "--unstable-detect-cjs", "main.ts"]
+FROM oven/bun:1.4.4
+WORKDIR /app
+ENV NODE_ENV=production BACKUP_DIR=/app/backups
+RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg postgresql-client-17 \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o bun -g bun /app/backups \
+    && install -d -m 0700 -o bun -g bun /app/link-reader
+COPY --from=prod-deps --chown=bun:bun /app/node_modules ./node_modules
+COPY --from=builder --chown=bun:bun /app/src ./src
+COPY --from=builder --chown=bun:bun /app/locales ./locales
+COPY --from=builder --chown=bun:bun /app/shared ./shared
+COPY --from=builder --chown=bun:bun /app/web/build ./web/build
+COPY --from=builder --chown=bun:bun /app/package.json ./package.json
+USER bun
+CMD ["bun", "src/main.ts"]
