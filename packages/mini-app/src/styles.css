@@ -1,7 +1,12 @@
-*, *::before, *::after {
+*,
+*::before,
+*::after {
     box-sizing: border-box;
 }
-h1, h2, h3, p {
+h1,
+h2,
+h3,
+p {
     margin: 0;
 }
 fieldset {
@@ -352,5 +357,10 @@ select:focus-visible {
     }
 }
 
-.selection-search { width: 100%; margin-bottom: 0.75rem; }
-.selection-options button[aria-pressed='true'] { font-weight: 700; }
+.selection-search {
+    width: 100%;
+    margin-bottom: 0.75rem;
+}
+.selection-options button[aria-pressed='true'] {
+    font-weight: 700;
+}
