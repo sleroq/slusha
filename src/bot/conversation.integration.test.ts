@@ -333,10 +333,13 @@ async function appFixture(
                         },
                     });
                 return Response.json({
-                    data: {
-                        name: 'Mira',
-                        description: 'A curious stargazer',
-                        personality: 'gentle',
+                    node: {
+                        id: 12,
+                        definition: {
+                            name: 'Mira',
+                            personality: 'A curious stargazer',
+                            tavern_personality: 'gentle',
+                        },
                     },
                 });
             },

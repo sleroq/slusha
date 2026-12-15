@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { GrammyError, InlineKeyboard, type Api } from 'grammy';
 import type { CallbackQuery, InlineQuery, InlineQueryResultArticle } from 'grammy/types';
-import { pageSize, type Characters } from '../characters';
+import { pageSize, type Character, type Characters } from '../characters';
 import type { Db } from '../db/client';
 import { chats } from '../db/schema';
 import { t } from '../i18n';
@@ -227,11 +227,20 @@ export function createCharacterHandler({
                     } else {
                         const id = Number(value);
                         if (Number.isSafeInteger(id) && id > 0) {
-                            const selected = await characters.select(chatId, id, query.from.id);
-                            answer = t(locale, 'character-selected', { name: selected.name }).slice(
-                                0,
-                                200,
-                            );
+                            // Alias generation can outlast Telegram's callback deadline.
+                            await answerBestEffort(() => api.answerCallbackQuery(query.id));
+                            let selected: Character;
+                            try {
+                                selected = await characters.select(chatId, id, query.from.id);
+                            } catch (error) {
+                                console.error('Character selection failed', error);
+                                await delivery.send(
+                                    chatId,
+                                    t(locale, 'character-select-error'),
+                                    topicOptions,
+                                );
+                                return;
+                            }
                             await delivery.send(
                                 chatId,
                                 t(locale, 'character-user-selected', {
@@ -243,6 +252,7 @@ export function createCharacterHandler({
                                     reply_markup: keyboard(locale, chatId, selected.id),
                                 },
                             );
+                            return;
                         }
                     }
                 }

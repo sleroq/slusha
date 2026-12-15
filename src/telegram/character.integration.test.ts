@@ -66,7 +66,8 @@ test.skipIf(!databaseUrl)('inline search and callbacks use target chat authoriza
                     },
                 });
             }
-            return Response.json({ data: { name: 'Mira' } });
+            expect(requests.at(-1)?.method).toBe('answerCallbackQuery');
+            return Response.json({ node: { id: 1, definition: { name: 'Mira' } } });
         },
     });
 

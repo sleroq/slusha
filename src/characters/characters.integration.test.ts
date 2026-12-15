@@ -17,11 +17,17 @@ test.skipIf(!databaseUrl)(
         url.searchParams.set('options', `-c search_path=${schema}`);
         const { db, close } = createDb(url.toString());
         let card = JSON.stringify({
-            data: {
-                name: 'Alice',
-                description: 'A traveler',
-                personality: ['curious', 'kind'],
-                system_prompt: 'Stay in character',
+            node: {
+                id: 12,
+                definition: {
+                    name: 'Alice',
+                    description: 'Listing',
+                    personality: 'A traveler',
+                    tavern_personality: 'curious and kind',
+                    system_prompt: 'Stay in character',
+                    example_dialogs: 'Hello',
+                    post_history_instructions: 'Remember home',
+                },
             },
         });
         let search = JSON.stringify({
@@ -41,7 +47,8 @@ test.skipIf(!databaseUrl)(
             },
         });
         const requests: URL[] = [];
-        async function request(input: URL) {
+        async function request(input: URL, init: RequestInit) {
+            expect(new Headers(init.headers).get('user-agent')).toBe('Slusha/1.0');
             const target = new URL(String(input));
             requests.push(target);
             if (target.hostname === 'gateway.chub.ai') return new Response(search);
@@ -74,28 +81,32 @@ test.skipIf(!databaseUrl)(
             expect(requests[1]?.searchParams.get('excludetopics')).toBe('');
             expect(requests[1]?.searchParams.get('page')).toBe('3');
             const selected = await characters.select(-1, 12, 42);
-            expect(requests[2]?.pathname).toBe(
-                '/api/v4/projects/12/repository/files/raw%252Ftavern_raw.json/raw',
-            );
+            expect(requests[2]?.href).toBe('https://ro.chub.ai/api/characters/12?full=true');
             expect(selected).toEqual({
                 id: 12,
                 name: 'Alice',
                 description: 'A traveler',
-                personality: 'curious\nkind',
+                personality: 'curious and kind',
                 scenario: '',
                 systemPrompt: 'Stay in character',
-                exampleDialogue: '',
+                exampleDialogue: 'Hello',
+                postHistoryInstructions: 'Remember home',
                 names: ['Мира'],
             });
             expect(await characters.get(-1)).toEqual(selected);
             expect(await characters.get(-2)).toBeUndefined();
             card = JSON.stringify({
-                data: { name: 'Bob', scenario: 'A scene', mes_example: 'Hello' },
+                node: { id: 13, definition: { name: 'Bob', scenario: 'A scene' } },
             });
             await characters.select(-2, 13, 42);
-            card = JSON.stringify({ data: { name: 'Too long', description: 'x'.repeat(32_001) } });
+            expect(characters.select(-1, 14, 42)).rejects.toThrow('different character');
+            card = JSON.stringify({
+                node: { id: 14, definition: { name: 'Too long', personality: 'x'.repeat(32_001) } },
+            });
             expect(characters.select(-1, 14, 42)).rejects.toThrow();
-            card = JSON.stringify({ data: { name: 'Invalid', scenario: 5 } });
+            card = JSON.stringify({
+                node: { id: 14, definition: { name: 'Invalid', scenario: 5 } },
+            });
             expect(characters.select(-1, 14, 42)).rejects.toThrow();
             expect(await characters.get(-1)).toEqual(selected);
             search = JSON.stringify({ data: { nodes: [{ id: 'bad', name: 'Invalid' }] } });
@@ -155,30 +166,51 @@ test.skipIf(!databaseUrl)(
             const settings = createSettings(db, { models: ['a', 'b'], defaultModel: 'a' });
             const target = { scope: 'user', userId: 42 } as const;
             await settings.setOption(target, 'ai.characterNamesModel', 'b');
-            await settings.setOption(target, 'ai.reasoningLevel', 'low');
-            await settings.setOption(target, 'ai.characterNamesReasoningLevel', 'high');
+            await settings.setOption(target, 'ai.reasoningLevel', 'high');
+            await settings.setOption(target, 'ai.characterNamesReasoningLevel', 'low');
             const budgets = createBudgets(db, { user: 1000 });
+            async function fetchCard(url: URL) {
+                return Response.json({
+                    node: {
+                        id: Number(url.pathname.split('/').at(-1)),
+                        definition: { name: 'Alice' },
+                    },
+                });
+            }
             const characters = createCharacters({
                 db,
                 generateNames: createNameGenerator({ models, settings, budgets }),
-                fetch: async () => Response.json({ data: { name: 'Alice' } }),
+                fetch: fetchCard,
             });
 
+            const aliases = Array.from({ length: 9 }, (_, i) => `Alias ${i}`);
+            const names = [' Алиса ', 'Alice', 'алиса', '  ', ...aliases];
             const response = fauxAssistantMessage(
-                '```json\n{"names":["Алиса","Alice","алиса","  "]}\n```',
+                '```json\n' + JSON.stringify({ names }) + '\n```',
             );
             response.usage = { ...response.usage, input: 2, output: 3, cacheRead: 1 };
             let reasoning: string | undefined;
             faux.setResponses([
-                (_context, options, _state, model) => {
+                (context, options, _state, model) => {
+                    expect(JSON.stringify(context.messages)).toContain('up to 10');
                     expect(model.id).toBe('b');
+                    expect(options?.sessionId).toBe('character-names:12');
                     reasoning = options?.reasoning;
                     return response;
                 },
             ]);
             const selected = await characters.select(-1, 12, 42);
-            expect(reasoning).toBe('high');
-            expect(selected.names).toEqual(['Алиса', 'Alice']);
+            expect(reasoning).toBe('low');
+            expect(selected.names).toEqual(['Алиса', 'Alice', ...aliases.slice(0, 8)]);
+
+            const legacyNames = ['Алиса', 'Alice', ...aliases];
+            const oversized = createCharacters({
+                db,
+                generateNames: async () => legacyNames,
+                fetch: fetchCard,
+            });
+            expect(oversized.select(-1, 13, 42)).rejects.toThrow();
+            expect(await oversized.get(-1)).toEqual(selected);
 
             const invalid = fauxAssistantMessage('not json');
             invalid.usage = { ...invalid.usage, input: 2, output: 3, cacheRead: 1 };
@@ -222,11 +254,17 @@ test.skipIf(!databaseUrl)(
                     settings,
                     budgets: createBudgets(db, { user: 1 }),
                 }),
-                fetch: async () => Response.json({ data: { name: 'Alice' } }),
+                fetch: fetchCard,
             });
             const count = faux.state.callCount;
             expect(exhausted.select(-1, 14, 42)).rejects.toThrow('Budget exhausted');
             expect(faux.state.callCount).toBe(count);
+            await sql.unsafe(
+                `UPDATE ${schema}.settings SET value = jsonb_set(value, '{names}', $1::text::jsonb) WHERE key = 'character'`,
+                [JSON.stringify(legacyNames)],
+            );
+            const legacy = createCharacters({ db, generateNames: async () => ['Alice'] });
+            expect((await legacy.get(-1))?.names).toEqual(legacyNames);
             await sql.unsafe(
                 `UPDATE ${schema}.settings SET value = value - 'names' WHERE key = 'character'`,
             );

@@ -5,6 +5,9 @@ import { settings } from '../db/schema';
 
 const promptLimit = 32_000;
 export const pageSize = 20;
+export const generatedNameLimit = 10;
+const namesSchema = z.array(z.string().trim().min(1).max(256)).min(1);
+const generatedNamesSchema = namesSchema.max(generatedNameLimit);
 const characterSchema = z
     .object({
         id: z.number().int().positive(),
@@ -15,7 +18,7 @@ const characterSchema = z
         systemPrompt: z.string(),
         exampleDialogue: z.string(),
         postHistoryInstructions: z.string().optional(),
-        names: z.array(z.string().trim().min(1).max(256)).min(1).optional(),
+        names: namesSchema.optional(),
     })
     .refine(
         (character) =>
@@ -52,9 +55,13 @@ const cardSchema = z.object({
     personality: z.union([z.string(), z.array(z.string())]).nullish(),
     scenario: z.string().nullish(),
     system_prompt: z.string().nullish(),
-    mes_example: z.string().nullish(),
+    tavern_personality: z.string().nullish(),
+    example_dialogs: z.string().nullish(),
+    post_history_instructions: z.string().nullish(),
 });
-const cardResponseSchema = z.object({ data: cardSchema });
+const cardResponseSchema = z.object({
+    node: z.object({ id: z.number().int().positive(), definition: cardSchema }),
+});
 
 export type Character = z.infer<typeof characterSchema>;
 
@@ -62,11 +69,16 @@ function cardFields(card: z.infer<typeof cardSchema>) {
     const personality = card.personality ?? '';
     return {
         name: card.name,
-        description: card.description ?? '',
-        personality: Array.isArray(personality) ? personality.join('\n') : personality,
+        // Chub's personality is the card body; description is the public listing.
+        description:
+            (Array.isArray(personality) ? personality.join('\n') : personality) ||
+            card.description ||
+            '',
+        personality: card.tavern_personality ?? '',
         scenario: card.scenario ?? '',
         systemPrompt: card.system_prompt ?? '',
-        exampleDialogue: card.mes_example ?? '',
+        exampleDialogue: card.example_dialogs ?? '',
+        postHistoryInstructions: card.post_history_instructions ?? '',
     };
 }
 
@@ -87,16 +99,19 @@ export function characterInstructions(character: Character) {
 export function createCharacters({
     db,
     generateNames,
-    fetch: request = (url: URL) => globalThis.fetch(url, { signal: AbortSignal.timeout(15_000) }),
+    fetch: request = globalThis.fetch,
 }: {
     db: Db;
     generateNames: (character: Character, chatId: number, userId: number) => Promise<unknown>;
-    fetch?: (url: URL) => Promise<Response>;
+    fetch?: (url: URL, init: RequestInit) => Promise<Response>;
 }) {
     const cache = new Map<number, Character | undefined>();
 
     async function json(url: URL) {
-        const response = await request(url);
+        const response = await request(url, {
+            headers: { 'User-Agent': 'Slusha/1.0' },
+            signal: AbortSignal.timeout(15_000),
+        });
         if (!response.ok) {
             await response.body?.cancel();
             throw new Error(`Chub request failed: ${response.status}`);
@@ -166,16 +181,13 @@ export function createCharacters({
         },
         async select(chatId: number, id: number, userId: number) {
             z.number().int().positive().parse(id);
-            const url = new URL(
-                `https://api.chub.ai/api/v4/projects/${id}/repository/files/raw%252Ftavern_raw.json/raw?ref=main&response_type=blob`,
+            const url = new URL(`https://ro.chub.ai/api/characters/${id}?full=true`);
+            const { node } = cardResponseSchema.parse(await json(url));
+            if (node.id !== id) throw new Error('Chub returned a different character');
+            const character = characterSchema.parse({ id, ...cardFields(node.definition) });
+            character.names = generatedNamesSchema.parse(
+                await generateNames(character, chatId, userId),
             );
-            const { data } = cardResponseSchema.parse(await json(url));
-            const character = characterSchema.parse({ id, ...cardFields(data) });
-            character.names = z
-                .array(z.string().trim().min(1).max(256))
-                .min(1)
-                .max(40)
-                .parse(await generateNames(character, chatId, userId));
             await db
                 .insert(settings)
                 .values({

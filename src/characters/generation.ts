@@ -4,16 +4,13 @@ import { z } from 'zod';
 import { modelReasoningLevels } from '../agent/models';
 import type { Budgets } from '../bot/budget';
 import type { Settings } from '../settings';
-import type { Character } from './index';
+import { type Character, generatedNameLimit } from './index';
 
 const usageSchema = z.object({
     input: z.number().int().nonnegative(),
     output: z.number().int().nonnegative(),
     cacheRead: z.number().int().nonnegative(),
     cost: z.object({ total: z.number().nonnegative() }).optional(),
-});
-const responseSchema = z.object({
-    names: z.array(z.string().trim().min(1).max(256)).min(1).max(40),
 });
 
 function parseNames(text: string): string[] {
@@ -38,9 +35,9 @@ function parseNames(text: string): string[] {
         if (!value || seen.has(key)) continue;
         seen.add(key);
         normalized.push(value);
-        if (normalized.length === 40) break;
+        if (normalized.length === generatedNameLimit) break;
     }
-    return responseSchema.parse({ names: normalized }).names;
+    return normalized;
 }
 
 export function createNameGenerator({
@@ -60,20 +57,21 @@ export function createNameGenerator({
         if (!model) throw new Error('Character name model unavailable');
 
         const context: Context = {
-            systemPrompt:
-                'Generate names used to address this character in Russian and English, including transliterations, diminutives and similar forms. Return only JSON: {"names":["name", ...]}. Return at most 40 names, each at most 256 characters.',
+            systemPrompt: `Return only JSON: {"names":["name", ...]}. List up to ${generatedNameLimit} natural ways to address the given character in Russian and English. Include the original name, transliterations and common short forms or diminutives. Exclude generic titles and unrelated words.`,
             messages: [
                 {
                     role: 'user',
-                    content: JSON.stringify({
-                        name: character.name,
-                        description: character.description,
-                    }),
+                    content: JSON.stringify({ name: character.name }),
                     timestamp: Date.now(),
                 },
             ],
         };
-        const options = { maxTokens: 1000, cacheRetention: 'none' } satisfies StreamOptions;
+        const options = {
+            sessionId: `character-names:${character.id}`,
+            // The provider counts reasoning tokens against the completion limit.
+            maxTokens: 4096,
+            cacheRetention: 'none',
+        } satisfies StreamOptions;
         const level = effective['ai.characterNamesReasoningLevel'];
         let result: AssistantMessage;
         try {
