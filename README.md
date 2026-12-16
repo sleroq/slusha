@@ -24,6 +24,13 @@ Smartest girl in telegram.
     </summary>
     <img src="https://i.ibb.co/SwmDZVWp/photo-2025-02-26-20-19-10.jpg" alt="Media support showcase">
   </details>
+- <details>
+    <summary>
+      Collects stickers shared in each chat and sends them in replies
+    </summary>
+    <img src=".github/assets/sticker-reply.png" alt="Slusha replying to «мяу?» with a cat sticker">
+  </details>
+- Manages its own memory in Markdown files using a simulated shell
 - Chat summary command disabled
 - <details>
     <summary>
