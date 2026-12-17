@@ -281,12 +281,9 @@ const telegramReplyHook = hook(GenerationTask, {
                 if (entry.kind !== 'slusha.input' || checkpointSchema.parse(entry.data).unsolicited)
                     return;
                 return {
-                    continue: [
-                        {
-                            type: 'text',
-                            text: `Your answer was not sent to Telegram. Use codemode to send it now only if you really want to reply. Use the appropriate delivery tool for the original request, not this reminder. Otherwise, await tools.skip({}).`,
-                        },
-                    ],
+                    kind: 'continue',
+                    continue:
+                        'Your answer was not sent to Telegram. Use codemode to send it now only if you really want to reply. Use the appropriate delivery tool for the original request, not this reminder. Otherwise, await tools.skip({}).',
                 };
             }
             for (const message of entry.model ?? []) {

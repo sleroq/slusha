@@ -55,6 +55,8 @@ const sandbox = createSandbox({
 const telegramApiRoot = process.env.TELEGRAM_API_ROOT ?? 'https://api.telegram.org';
 const api = createTelegramApi(botToken, telegramApiRoot);
 const me = await api.getMe();
+const botUsername = me.username ?? me.active_usernames?.[0];
+if (!botUsername) throw new Error('Telegram bot needs a username for command routing');
 
 function registerCommands(commands: BotCommand[], languageCode?: LanguageCode) {
     return Promise.all([
@@ -176,7 +178,7 @@ const { sessions, processUpdate, recovery, storage } = await openBotRuntime({
     api,
     previews,
     botId: me.id,
-    botUsername: me.username,
+    botUsername,
     botToken,
     creatorId,
     telegramApiRoot,
@@ -194,7 +196,7 @@ const ingestion = createIngestion({
     db,
     processUpdate,
     api: pollingApi(api),
-    botUsername: me.username,
+    botUsername,
     onError: (error) => console.error('Telegram ingestion:', error),
 });
 const configHandler = createConfigHandler({

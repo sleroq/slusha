@@ -34,7 +34,6 @@ import {
     type TaskQuery,
     type TaskRecord,
 } from '@earendil-works/pi-durable';
-import type { ParameterOrJSON } from 'postgres';
 import type { Sql } from '../db/client';
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
@@ -45,7 +44,7 @@ type RecordsByTable = {
     pi_tasks: StoredTask;
     pi_submissions: SubmissionRecord;
 };
-type Param = ParameterOrJSON<never>;
+type Param = string | number | boolean | null;
 type Queryable = {
     unsafe<Row extends object[]>(query: string, params?: Param[]): PromiseLike<Row>;
 };
@@ -828,8 +827,8 @@ export class PostgresStorage implements Storage {
             this.#nextId = Math.max(this.#nextId, candidateNextId);
             for (const [index, seq] of seqs.entries()) receive(index, seq);
             return refused === undefined
-                ? { stored: seqs.length }
-                : { stored: seqs.length, refused: refused.error };
+                ? { kind: 'stored', stored: seqs.length }
+                : { kind: 'refused', stored: seqs.length, refused: refused.error };
         });
     }
 

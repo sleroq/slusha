@@ -7,6 +7,7 @@ import {
     fauxProvider,
     fauxThinking,
     fauxToolCall,
+    getCurrentSystemMessage,
     getCurrentSystemPrompt,
     getCurrentTools,
     type Message,
@@ -40,6 +41,7 @@ import { createSettings } from '../settings';
 import { createIngestion } from '../telegram/ingestion';
 
 import { startTelemetry } from '../telemetry';
+import { readTraceBody } from '../telemetry/collector-fixture';
 import { createBudgets, type BudgetLimits } from './budget';
 import { openBotRuntime } from './runtime';
 import { flushReply } from './reply-fixture';
@@ -1809,7 +1811,7 @@ test.skipIf(!databaseUrl)(
             hostname: '127.0.0.1',
             port: 0,
             async fetch(request) {
-                exports.push(await request.text());
+                exports.push(await readTraceBody(request));
                 return Response.json({});
             },
         });
@@ -2092,7 +2094,7 @@ test.skipIf(!databaseUrl)(
                     const id = failure ? 'failure-span' : 'reply-generation';
                     return Response.json({ data: available ? [{ traceId, id }] : [] });
                 }
-                requests.push(await request.text());
+                requests.push(await readTraceBody(request));
                 return Response.json({});
             },
         });
@@ -2989,28 +2991,21 @@ test.skipIf(!databaseUrl)('only Slusha admins can toggle the shell tool', async 
 
         await processUpdate(update(1, '/shell off'));
         let offered: string[] = [];
-        let prompt = '';
-        faux.setResponses([
-            (input) => {
-                offered = getCurrentTools(input.messages).map((tool) => tool.name);
-                prompt = JSON.stringify(input.messages);
-                return fauxAssistantMessage('done');
-            },
-        ]);
+        let codemode = '';
+        function inspectTools({ messages }: { messages: readonly Message[] }) {
+            offered = getCurrentTools(messages).map((tool) => tool.name);
+            codemode = getCurrentSystemMessage(messages)?.sections?.codemode ?? '';
+            return fauxAssistantMessage('done');
+        }
+        faux.setResponses([inspectTools]);
         await processUpdate(update(2, 'hello'));
         expect(offered).toEqual(['codemode']);
-        expect(prompt).not.toContain('Run a shell command in this chat');
+        expect(codemode).not.toMatch(/\bshell\b/);
         await processUpdate(update(3, '/shell on'));
-        faux.setResponses([
-            (input) => {
-                offered = getCurrentTools(input.messages).map((tool) => tool.name);
-                prompt = JSON.stringify(input.messages);
-                return fauxAssistantMessage('done');
-            },
-        ]);
+        faux.setResponses([inspectTools]);
         await processUpdate(update(4, 'hello again'));
         expect(offered).toEqual(['codemode']);
-        expect(prompt).toContain('Run a shell command in this chat');
+        expect(codemode).toMatch(/\bshell\b/);
     });
 });
 
@@ -4856,7 +4851,7 @@ test.skipIf(!databaseUrl)(
             async fetch(request) {
                 langfuseRequests.push({
                     path: new URL(request.url).pathname,
-                    body: await request.text(),
+                    body: await readTraceBody(request),
                 });
                 return Response.json({});
             },

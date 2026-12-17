@@ -214,21 +214,6 @@ function AppRoot(props: { createHost: HostFactory }) {
     const [auth, setAuth] = createSignal('');
     const [bootError, setBootError] = createSignal('');
     const [ready, setReady] = createSignal(false);
-    const [currentRoute, setCurrentRoute] = createSignal<Route>(
-        parseRoute(globalThis.location.pathname, globalThis.location.search),
-    );
-    let canonicalNavigation = (_selection: ConfigSelection) => {};
-
-    const session = createSettingsSession({
-        auth: () => auth(),
-        selection: () => {
-            if (currentRoute().valid) return currentRoute().selection;
-            return undefined;
-        },
-        enabled: () => ready() && currentRoute().valid,
-        onSaved: adapter.notifySuccess,
-        onCanonicalSelection: (selection) => canonicalNavigation(selection),
-    });
 
     const Router = createRouter({
         scrollRestoration: true,
@@ -261,9 +246,6 @@ function AppRoot(props: { createHost: HostFactory }) {
                     ready={ready}
                     bootError={bootError}
                     adapter={adapter}
-                    session={session}
-                    setRoute={setCurrentRoute}
-                    registerCanonical={(handler) => (canonicalNavigation = handler)}
                     registerHandlers={(handlers) => {
                         backHandler = handlers.back;
                         mainHandler = handlers.main;
@@ -279,33 +261,24 @@ function RouteOwner(props: {
     ready: () => boolean;
     bootError: () => string;
     adapter: TelegramAdapter;
-    session: ReturnType<typeof createSettingsSession>;
-    setRoute: (route: Route) => void;
-    registerCanonical: (handler: (selection: ConfigSelection) => void) => void;
     registerHandlers: (handlers: { back: () => void; main: () => void }) => void;
 }) {
     const location = useLocation<SettingsHistoryState>();
     const route = createMemo(() => parseRoute(location.pathname, location.search));
     const navigate = useNavigate();
 
-    const registerCanonical = untrack(() => props.registerCanonical);
-    registerCanonical((selection) => {
-        const currentRoute = untrack(() => route());
-        if (
-            currentRoute.valid &&
-            currentRoute.kind === 'home' &&
-            currentRoute.selection === undefined
-        ) {
-            navigate(selectionUrl(selection), { replace: true });
-        }
-    });
-
-    createEffect(
-        () => [location.pathname, location.search],
-        () => {
-            props.setRoute(route());
+    const session = createSettingsSession({
+        auth: () => props.auth(),
+        selection: () => (route().valid ? route().selection : undefined),
+        enabled: () => props.ready() && route().valid,
+        onSaved: () => props.adapter.notifySuccess(),
+        onCanonicalSelection: (selection) => {
+            const current = untrack(route);
+            if (current.valid && current.kind === 'home' && current.selection === undefined) {
+                navigate(selectionUrl(selection), { replace: true });
+            }
         },
-    );
+    });
 
     return (
         <Show when={props.ready()} fallback={<Loading label="Starting settings" />}>
@@ -324,7 +297,7 @@ function RouteOwner(props: {
                         location={location}
                         navigate={navigate}
                         adapter={props.adapter}
-                        session={props.session}
+                        session={session}
                         registerHandlers={props.registerHandlers}
                     />
                 </Show>
@@ -365,7 +338,7 @@ function SettingsApp(props: SettingsAppProps) {
             const update = () => setOpenDialog(hasOpenDialog());
             document.addEventListener(DIALOG_CHANGE_EVENT, update);
             update();
-            onCleanup(() => document.removeEventListener(DIALOG_CHANGE_EVENT, update));
+            return () => document.removeEventListener(DIALOG_CHANGE_EVENT, update);
         },
     );
 
@@ -403,18 +376,10 @@ function SettingsApp(props: SettingsAppProps) {
     onCleanup(() => registerHandlers({ back: () => {}, main: () => {} }));
 
     createEffect(
-        () => [
-            session.dirty(),
-            saveLabel(),
-            session.saving(),
-            Object.keys(session.validation()).join(','),
-            openDialog(),
-            parentUrl(),
-        ],
         () => {
             const dirty = session.dirty();
             const saving = session.saving();
-            props.adapter.sync({
+            return {
                 confirmClosing: dirty,
                 backVisible: Boolean(parentUrl()) || openDialog(),
                 main: {
@@ -423,8 +388,9 @@ function SettingsApp(props: SettingsAppProps) {
                     enabled: dirty && Object.keys(session.validation()).length === 0 && !saving,
                     loading: saving,
                 },
-            });
+            };
         },
+        (chrome) => props.adapter.sync(chrome),
     );
 
     function routeTo(

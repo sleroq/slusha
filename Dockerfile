@@ -1,5 +1,7 @@
-FROM oven/bun:1.4.4 AS builder
+FROM oven/bun:1.4.5 AS base
 WORKDIR /app
+
+FROM base AS builder
 COPY package.json bun.lock ./
 COPY web/package.json ./web/package.json
 COPY packages/mini-app/package.json ./packages/mini-app/package.json
@@ -7,15 +9,13 @@ RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build:web
 
-FROM oven/bun:1.4.4 AS prod-deps
-WORKDIR /app
+FROM base AS prod-deps
 COPY package.json bun.lock ./
 COPY web/package.json ./web/package.json
 COPY packages/mini-app/package.json ./packages/mini-app/package.json
 RUN bun install --frozen-lockfile --production
 
-FROM oven/bun:1.4.4
-WORKDIR /app
+FROM base
 ENV NODE_ENV=production BACKUP_DIR=/app/backups
 RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \

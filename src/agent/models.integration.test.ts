@@ -150,7 +150,7 @@ test('discovers advertised reasoning efforts and retains them on refresh failure
             id: 'deepseek-v4.1-flash',
             capabilities: { reasoning: { supported: true, effort: ['max', 'xhigh', 'high'] } },
         },
-        { id: 'hy3', capabilities: { reasoning: { supported: true, effort: ['high', 'low'] } } },
+        { id: 'hy4', capabilities: { reasoning: { supported: true, effort: ['high', 'low'] } } },
         { id: 'deepseek-v4-pro', capabilities: { reasoning: { supported: true } } },
         {
             id: 'new-model',
@@ -177,16 +177,16 @@ test('discovers advertised reasoning efforts and retains them on refresh failure
 
     expect(catalog.reasoningLevels('deepseek-v4.1-flash')).toEqual(['low', 'high', 'max']);
     expect(catalog.reasoningLevels('minimax-m3')).toEqual([]);
-    expect(catalog.reasoningLevels('hy3')).toEqual(['off', 'low', 'high']);
+    expect(catalog.reasoningLevels('hy4')).toEqual(['off', 'high']);
     await catalog.refresh();
     expect(catalog.reasoningLevels('deepseek-v4.1-flash')).toEqual(['high', 'xhigh', 'max']);
-    expect(catalog.reasoningLevels('hy3')).toEqual(['low', 'high']);
+    expect(catalog.reasoningLevels('hy4')).toEqual(['low', 'high']);
     expect(catalog.reasoningLevels('deepseek-v4-pro')).toEqual([]);
     expect(catalog.reasoningLevels('new-model')).toEqual(['off', 'minimal', 'medium', 'max']);
     expect(catalog.reasoningLevels('disabled')).toEqual([]);
     expect(catalog.reasoningLevels('missing')).toEqual([]);
     const flash = models.getModel('opencode-go', 'deepseek-v4.1-flash')!;
-    const hy3 = models.getModel('opencode-go', 'hy3')!;
+    const hy4 = models.getModel('opencode-go', 'hy4')!;
     const dynamic = models.getModel('opencode-go', 'new-model')!;
     expect(flash.thinkingLevelMap).toEqual({
         off: null,
@@ -197,7 +197,7 @@ test('discovers advertised reasoning efforts and retains them on refresh failure
         xhigh: 'xhigh',
         max: 'max',
     });
-    expect(hy3.thinkingLevelMap?.off).toBe('none');
+    expect(hy4.thinkingLevelMap?.off).toBe('none');
     expect(dynamic.thinkingLevelMap?.off).toBe('none');
     expect(modelReasoningLevels(dynamic)).toEqual(catalog.reasoningLevels('new-model'));
     expect(clampThinkingLevel(flash, 'xhigh')).toBe('xhigh');

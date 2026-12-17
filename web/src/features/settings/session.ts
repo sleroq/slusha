@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/solid-query';
-import { createEffect, createMemo, createSignal } from 'solid-js';
+import { createEffect, createMemo, createSignal, snapshot, untrack } from 'solid-js';
 import type {
     ConfigField,
     ConfigResponse,
@@ -38,9 +38,10 @@ export function createSettingsSession(props: {
     let installed: ConfigResponse | undefined;
     let installedKey = '';
 
+    const selection = createMemo(() => props.selection(), { equals: sameSelection });
     const query = useQuery<ConfigResponse, ConfigApiError>(() => ({
-        queryKey: configQueryKey(props.selection()),
-        queryFn: ({ signal }) => loadConfig(props.auth(), props.selection(), signal),
+        queryKey: configQueryKey(selection()),
+        queryFn: ({ signal }) => loadConfig(props.auth(), selection(), signal),
         retry: false,
         refetchOnWindowFocus: false,
         enabled: props.enabled?.() ?? true,
@@ -51,36 +52,32 @@ export function createSettingsSession(props: {
     const resetKeys = createMemo(() => draft.resetKeys);
     const dirtyFields = createMemo(() => draft.dirtyFields());
     const dirty = createMemo(() => dirtyFields().length > 0);
-    const selectionKey = createMemo(() => configQueryKey(props.selection()).join(':'));
+
+    createEffect(selection, (current) => {
+        installed = undefined;
+        installedKey = configQueryKey(current).join(':');
+        setSaveError(undefined);
+        const cached = client.getQueryData<ConfigResponse>(configQueryKey(current));
+        if (cached) {
+            installed = cached;
+            draft.install(cached);
+        } else {
+            draft.install({ fields: [] });
+        }
+    });
 
     createEffect(
-        () => selectionKey(),
-        (key) => {
-            installed = undefined;
-            installedKey = key;
-            setSaveError(undefined);
-            const cached = client.getQueryData<ConfigResponse>(configQueryKey(props.selection()));
-            if (cached) {
-                installed = cached;
-                draft.install(cached);
-            } else {
-                draft.install({ fields: [] });
-            }
-        },
-    );
-
-    createEffect(
-        () => query.data,
-        (data) => {
+        () => ({ data: snapshot(query.data), current: selection() }),
+        ({ data, current }) => {
             if (!data) return;
-            const key = configQueryKey(props.selection()).join(':');
-            if (props.selection() === undefined) {
+            const key = configQueryKey(current).join(':');
+            if (current === undefined) {
                 client.setQueryData(configQueryKey(selectionFor(data)), data);
                 props.onCanonicalSelection(selectionFor(data));
             }
             if (key !== installedKey || data !== installed) {
                 installedKey = key;
-                if (draft.dirtyFields().length === 0) {
+                if (!untrack(dirty)) {
                     installed = data;
                     draft.install(data);
                 }

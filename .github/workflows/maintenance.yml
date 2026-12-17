@@ -18,18 +18,16 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
 
             - name: Setup Bun
               uses: oven-sh/setup-bun@v2
-              with:
-                  bun-version: 1.4.4
 
             - name: Update workspace dependencies
               run: bun update --recursive
 
             - name: Create update PR
-              uses: peter-evans/create-pull-request@v7
+              uses: peter-evans/create-pull-request@v8
               with:
                   branch: chore/weekly-dependency-updates
                   delete-branch: true

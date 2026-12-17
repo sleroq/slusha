@@ -8,6 +8,7 @@ import {
 } from '@earendil-works/pi-ai';
 import { createRegistry, defineTool, Harness, MemoryStorage } from '@earendil-works/pi-durable';
 import { obj } from '@earendil-works/pi-schema';
+import { readTraceBody } from './collector-fixture';
 import { startTelemetry } from './index';
 
 test('exports the durable and model span tree on shutdown without exposing message content', async () => {
@@ -22,7 +23,7 @@ test('exports the durable and model span tree on shutdown without exposing messa
             requests.push({
                 path: new URL(request.url).pathname,
                 authorization: request.headers.get('authorization'),
-                body: await request.text(),
+                body: await readTraceBody(request),
             });
             return Response.json({});
         },

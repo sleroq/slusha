@@ -14,8 +14,7 @@ type DraftState = {
 };
 
 function copy<T>(value: T): T {
-    // SAFETY: draft values are schema-owned structured-clone values, and snapshot preserves their shape.
-    return structuredClone(snapshot(value as object)) as T;
+    return structuredClone(snapshot(value));
 }
 
 function valuesEqual(left: ConfigValue, right: ConfigValue | undefined) {
@@ -87,7 +86,7 @@ export function createSettingsDraft() {
         const baseline = Object.fromEntries(fields.map((field) => [field.key, copy(field.value)]));
         setState((current) => {
             reconcile(fields, 'key')(current.fields);
-            current.baseline = baseline;
+            reconcile(baseline)(current.baseline);
             current.rawInputs = {};
             current.validation = {};
             current.resetKeys = {};
@@ -110,8 +109,7 @@ export function createSettingsDraft() {
         return state.fields.filter(isDirty);
     }
 
-    function updateField(field: ConfigField, rawInput?: string) {
-        const next = copy(field);
+    function updateField(next: ConfigField, rawInput?: string) {
         const clearingOptional =
             (next.kind === 'boolean' ||
                 next.kind === 'number' ||
@@ -121,7 +119,7 @@ export function createSettingsDraft() {
             next.value === null;
         setState((current) => {
             const index = current.fields.findIndex((item) => item.key === next.key);
-            if (index >= 0) reconcile(next)(current.fields[index]);
+            if (index >= 0) current.fields[index].value = copy(next.value);
             current.resetKeys[next.key] = clearingOptional;
             if (rawInput !== undefined) current.rawInputs[next.key] = rawInput;
             else if (next.kind !== 'number') delete current.rawInputs[next.key];
@@ -145,9 +143,7 @@ export function createSettingsDraft() {
                         allowed?.length &&
                         (typeof reasoning.value !== 'string' || !allowed.includes(reasoning.value))
                     ) {
-                        reconcile({ ...copy(reasoning), value: 'default' })(
-                            current.fields[reasoningIndex],
-                        );
+                        reasoning.value = 'default';
                         delete current.resetKeys[reasoningKey];
                     }
                 }
@@ -224,13 +220,9 @@ export function createSettingsDraft() {
             const field = index >= 0 ? current.fields[index] : undefined;
             const baselineValue = current.baseline[key];
             if (field && field.value === null && baselineValue !== undefined) {
-                // SAFETY: current.baseline[key] was captured from the same ConfigField variant on install().
-                const restored = { ...copy(field), value: copy(baselineValue) } as ConfigField;
-                reconcile(restored)(current.fields[index]);
-                applyValidation(current, restored);
-            } else if (field) {
-                applyValidation(current, copy(field));
+                current.fields[index].value = copy(baselineValue);
             }
+            if (field) applyValidation(current, field);
         });
     }
 

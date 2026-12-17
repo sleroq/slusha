@@ -9,7 +9,7 @@ import {
     type Span,
     type Tracer,
 } from '@opentelemetry/api';
-import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
+import { TracerProvider } from '@opentelemetry/sdk-trace';
 import { CODEMODE_TOOL_NAME } from '@earendil-works/pi-durable/codemode';
 import type {
     AttributeValue,
@@ -378,7 +378,7 @@ export function startTelemetry(env: TelemetryEnv): Telemetry {
         shouldExportSpan: () => true,
         mediaUploadEnabled: true,
     });
-    const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+    const provider = new TracerProvider({ spanProcessors: [processor] });
     return {
         telemetry: new OtelContext(provider.getTracer('slusha.pi-durable')),
         lookupTrace: createTraceLookup(baseUrl, publicKey, secretKey),

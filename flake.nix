@@ -20,22 +20,6 @@
       perSystem =
         { pkgs, system, ... }:
         let
-          bunRelease =
-            {
-              aarch64-darwin = {
-                name = "bun-darwin-aarch64";
-                hash = "sha256-wkDX8My5DCY6hJ/NsJt+5iYw2SE0jtaq/ahrnVd7xRA=";
-              };
-              aarch64-linux = {
-                name = "bun-linux-aarch64";
-                hash = "sha256-uqa7NvUdblhWHgK76oJQOKnfRU9nPW13bou/hvjHhQ4=";
-              };
-              x86_64-linux = {
-                name = "bun-linux-x64";
-                hash = "sha256-v4zL+ysLgBWeD5ptFcVTF63YB3U028YTCj7bUvzLOVw=";
-              };
-            }
-            .${system};
           source = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
@@ -55,28 +39,13 @@
               ./packages/mini-app/src
             ];
           };
-          bun = pkgs.stdenvNoCC.mkDerivation {
-            pname = "bun";
-            version = "1.4.4";
-            src = pkgs.fetchurl {
-              url = "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/${bunRelease.name}.zip";
-              inherit (bunRelease) hash;
-            };
-            nativeBuildInputs = [
-              pkgs.unzip
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
-            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc.cc.lib ];
-            installPhase = ''
-              install -Dm755 bun $out/bin/bun
-            '';
-          };
           slusha = import ./nix/package.nix {
-            inherit pkgs bun source;
+            inherit pkgs source;
+            inherit (pkgs) bun;
             cacheHash =
               {
-                aarch64-linux = "sha256-fXWp1PbhTZaOe5gmOLRU9VJWifO3eJguy1Qh6OHDNQA=";
-                x86_64-linux = "sha256-LCfU60NeLXtJDER8AjWFoQ6vQHL5c+O40D/2cJ1Muro=";
+                aarch64-linux = "sha256-V08OE+xqkz+6l3Z9gGWSYQnJgHslkpjEpymKO+/F0F8=";
+                x86_64-linux = "sha256-j6Ud7h8aEJTST+C6tYkaOhbuHq1whg+EifikbNIt6DI=";
               }
               .${system};
           };

@@ -112,7 +112,7 @@ export function DialogSheet(
         closeNative();
         restoreBodyScroll();
         restoreFocus();
-        announceDialogChange();
+        queueMicrotask(announceDialogChange);
     });
 
     return (
