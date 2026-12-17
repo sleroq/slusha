@@ -4755,7 +4755,8 @@ test.skipIf(!databaseUrl)(
             await processUpdate({
                 update_id: 10,
                 message: {
-                    ...message(10, '/json', group),
+                    ...message(0, '/json', group),
+                    ephemeral_message_id: 10,
                     from: {
                         id: 43,
                         is_bot: false,
@@ -4776,6 +4777,8 @@ test.skipIf(!databaseUrl)(
             });
             const inspected = sent.at(-1);
             expect(inspected?.options).toMatchObject({
+                ephemeral_message_parameters: { receiver_user_id: 43 },
+                reply_parameters: { ephemeral_message_id: 10 },
                 message_thread_id: 7,
                 parse_mode: 'HTML',
             });

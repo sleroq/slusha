@@ -49,7 +49,7 @@ function escapeHtml(value: string) {
     return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
-function formatJsonInspect(message: Message, updateId: number | null): string {
+function formatJsonInspect(message: Message, updateId: number): string {
     const summary: string[] = [];
     const chatTitle = 'title' in message.chat ? message.chat.title : undefined;
     const chatMeta = chatTitle
@@ -111,6 +111,16 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
         if (message.chat.type === 'private' || deps.adminIds.includes(userId)) return true;
         const member = await delivery.getChatMember(message.chat.id, userId);
         return member.status === 'creator' || member.status === 'administrator';
+    }
+
+    async function handleJson(message: Message, updateId: number) {
+        if (!message.from || message.sender_chat) return;
+        await delivery.sendPrivateReply(
+            message,
+            message.from.id,
+            formatJsonInspect(message, updateId),
+            'HTML',
+        );
     }
 
     async function handleTrace(message: Message) {
@@ -390,11 +400,6 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
             );
         } else if (name === '/help') {
             await delivery.send(key.chatId, t(locale, 'help'), topicOptions);
-        } else if (name === '/json') {
-            await delivery.send(key.chatId, formatJsonInspect(message, event.updateId), {
-                ...topicOptions,
-                parse_mode: 'HTML',
-            });
         } else if (name === '/character') {
             await handleCharacterCommand(message, key, userId, locale, topicOptions);
         } else if (name === '/language' || name === '/hatemode' || name === '/shell') {
@@ -423,5 +428,5 @@ export function createCommandHandler(deps: CommandHandlerDeps) {
         }
     }
 
-    return { handleCommand, handleTrace };
+    return { handleCommand, handleJson, handleTrace };
 }

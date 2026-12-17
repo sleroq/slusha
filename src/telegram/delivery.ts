@@ -216,7 +216,12 @@ export function createTelegramDelivery(db: Db, api: Api) {
         }
     }
 
-    async function sendPrivateReply(message: Message, receiverUserId: number, text: string) {
+    async function sendPrivateReply(
+        message: Message,
+        receiverUserId: number,
+        text: string,
+        parseMode?: 'HTML',
+    ) {
         const { id: chatId, type } = message.chat;
         const direct = type === 'private';
         const id = message.ephemeral_message_id;
@@ -241,6 +246,7 @@ export function createTelegramDelivery(db: Db, api: Api) {
                     : { receiver_user_id: receiverUserId },
                 reply_parameters: replyParameters,
                 protect_content: true,
+                parse_mode: parseMode,
                 ...previewOptions,
             });
             const ephemeralId = sent.ephemeral_message_id;

@@ -79,7 +79,7 @@ export function createConversationHandler(options: Options) {
     const { runEvent, runBusinessReply } = turn;
     const { scheduleChatReply, scheduleBusinessReply, processDueReply, startPendingReplies } =
         createReplyScheduler({ ...options, turn, ensureCursor, inChatLane });
-    const { handleCommand, handleTrace } = createCommandHandler({
+    const { handleCommand, handleJson, handleTrace } = createCommandHandler({
         db,
         delivery,
         settings,
@@ -105,11 +105,10 @@ export function createConversationHandler(options: Options) {
                     ? commandName(message, options.botUsername)
                     : undefined;
             const allowedCommand =
-                name === '/json' ||
-                (userId !== undefined &&
-                    options.adminIds.includes(userId) &&
-                    name === '/start' &&
-                    message.chat.type === 'private');
+                userId !== undefined &&
+                options.adminIds.includes(userId) &&
+                name === '/start' &&
+                message.chat.type === 'private';
             if (!allowedCommand) return;
         }
 
@@ -393,9 +392,12 @@ export function createConversationHandler(options: Options) {
 
     async function processUpdate(update: Update) {
         // Ephemeral replies expire after 15 seconds; don't wait for generation or recovery.
-        if (update.message && commandName(update.message, options.botUsername) === '/trace')
-            return handleTrace(update.message);
-        if (update.message?.ephemeral_message_id !== undefined) return;
+        if (update.message) {
+            const name = commandName(update.message, options.botUsername);
+            if (name === '/trace') return handleTrace(update.message);
+            if (name === '/json') return handleJson(update.message, update.update_id);
+            if (update.message.ephemeral_message_id !== undefined) return;
+        }
 
         if (update.business_connection) {
             const connection = update.business_connection;

@@ -72,6 +72,7 @@ void Promise.all([
     registerCommands([
         { command: 'start', description: 'Приветствие и настройки' },
         { command: 'help', description: 'Список команд' },
+        { command: 'json', description: 'Показать JSON сообщения', is_ephemeral: true },
         {
             command: 'trace',
             description: 'Открыть трассировку ответа (админ бота)',
@@ -91,6 +92,7 @@ void Promise.all([
         [
             { command: 'start', description: 'Greet and open settings' },
             { command: 'help', description: 'Show command list' },
+            { command: 'json', description: 'Show message JSON', is_ephemeral: true },
             {
                 command: 'trace',
                 description: 'Open the reply trace (bot admin)',
