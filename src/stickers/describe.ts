@@ -139,13 +139,16 @@ export function createStickerDescriber({
             ],
         };
         const options = {
-            maxTokens: 1000,
+            maxTokens: 5_000,
             cacheRetention: 'none',
             sessionId: `sticker:${target.fileUniqueId}`,
         } satisfies StreamOptions;
-        const result = modelReasoningLevels(model).includes('off')
-            ? await models.completeSimple(model, context, { ...options, reasoning: undefined })
-            : await models.complete(model, context, options);
+        const levels = modelReasoningLevels(model);
+        const reasoning = (['medium', 'low'] as const).find((level) => levels.includes(level));
+        const result =
+            reasoning || levels.includes('off')
+                ? await models.completeSimple(model, context, { ...options, reasoning })
+                : await models.complete(model, context, options);
         await budgets.recordStandalone(chatId, userId, result.usage);
         if (result.stopReason !== 'stop') {
             const detail = result.errorMessage ? `: ${result.errorMessage}` : '';
