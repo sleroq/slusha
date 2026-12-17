@@ -2299,7 +2299,29 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
-    'model errors use a safe, specific reply only for the training denial',
+    'content filter retries once before sending a localized notice',
+    async () => {
+        await withApp(async ({ faux, sent, processUpdate }) => {
+            await processUpdate(update(1, '/language ru'));
+            sent.length = 0;
+            function filtered() {
+                return fauxAssistantMessage('', {
+                    stopReason: 'error',
+                    errorMessage: 'Provider finish_reason: content_filter',
+                });
+            }
+            faux.setResponses([filtered(), filtered()]);
+            await processUpdate(update(2, 'hello'));
+            expect(faux.state.callCount).toBe(2);
+            expect(sent.map((item) => item.text)).toEqual([
+                'фильтры не дают мне тебе ответить… 1984',
+            ]);
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'model errors distinguish training denial from unrelated failures',
     async () => {
         await withApp(async ({ faux, sent, processUpdate }) => {
             await processUpdate(update(1, '/language en'));

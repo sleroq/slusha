@@ -46,6 +46,8 @@ import { createReminderExtension, type ReminderActions } from './reminders';
 import { createSkillsExtension, loadBundledSkills, type SkillSource } from './skills';
 export { PostgresStorage } from './postgres-storage';
 
+export const contentFilterError = 'Provider finish_reason: content_filter';
+
 export type AgentKey = { chatId: number; topicId: number };
 export type AgentImage = { data: string; mimeType: string };
 export type AgentEvent = {
@@ -603,6 +605,19 @@ function extension(
     }
 
     const requestContextHook = hook(GenerationTask, {
+        async afterResponse(message, api, context) {
+            if (message.stopReason !== 'error') return;
+            if (
+                message.rawStopReason !== 'content_filter' &&
+                message.errorMessage !== contentFilterError
+            )
+                return;
+            message.errorMessage = contentFilterError;
+            if (await api.memo('slusha.contentFilterRetry', context)) return;
+            await api.memo('slusha.contentFilterRetry', true, context);
+            // pi-ai recognizes explicit retry guidance. Retry this generation, not prior tools.
+            message.errorMessage += ' (Slusha: please retry your request)';
+        },
         async beforeRequest({ messages }, api, context) {
             const agent = await api.snapshot(AgentDoc, api.conversationId, context);
             const model =

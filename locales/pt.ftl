@@ -47,6 +47,7 @@ lobotomy-confirm = Envie /lobotomy confirm para reiniciar a sessão e apagar os 
 lobotomy-reset-failed = Não foi possível apagar os arquivos do chat; a sessão não foi reiniciada.
 session-reset = Sessão reiniciada.
 reply-failed = Não foi possível gerar uma resposta. Tente novamente.
+reply-content-filter = os filtros não me deixam te responder… 1984
 reply-training-denied = O OpenCode Go bloqueou este modelo porque ele treina com dados das solicitações. Escolha nas configurações um modelo sem a indicação de treinamento.
 trace-usage = Responda a uma das minhas mensagens com /trace.
 trace-missing = Nenhum trace foi registrado para essa resposta.

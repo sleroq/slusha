@@ -47,6 +47,7 @@ lobotomy-confirm = Send /lobotomy confirm to reset the session and delete the ch
 lobotomy-reset-failed = Could not delete the chat workspace; the session was not reset.
 session-reset = Session reset.
 reply-failed = Could not generate a reply. Please try again.
+reply-content-filter = the filters won’t let me reply… literally 1984
 reply-training-denied = OpenCode Go blocked this model because it trains on request data. Choose a model not marked as training in settings.
 trace-usage = Reply to one of my messages with /trace.
 trace-missing = No trace was recorded for that reply.

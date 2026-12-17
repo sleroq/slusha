@@ -2,7 +2,7 @@ import type { Api } from 'grammy';
 import type { Message } from 'grammy/types';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
-import type { AgentKey, AgentSessions } from '../agent';
+import { contentFilterError, type AgentKey, type AgentSessions } from '../agent';
 import type { Characters } from '../characters';
 import type { Db } from '../db/client';
 import { chats } from '../db/schema';
@@ -246,16 +246,20 @@ export function createTurn(options: {
         );
         if (result.settlement.status !== 'done') {
             const settlement = result.settlement;
-            const trainingDenied =
+            const detail =
                 settlement.status === 'unanswered' &&
                 settlement.reason === 'model_error' &&
-                typeof settlement.detail === 'string' &&
-                settlement.detail.includes('opencode-go API error (400)') &&
-                settlement.detail.includes('This OpenCode Go model trains on request data.');
-            await notice(
-                trainingDenied ? 'reply-training-denied' : 'reply-failed',
-                settlement.trace?.traceId,
-            );
+                typeof settlement.detail === 'string'
+                    ? settlement.detail
+                    : '';
+            let id = 'reply-failed';
+            if (detail.startsWith(contentFilterError)) id = 'reply-content-filter';
+            else if (
+                detail.includes('opencode-go API error (400)') &&
+                detail.includes('This OpenCode Go model trains on request data.')
+            )
+                id = 'reply-training-denied';
+            await notice(id, settlement.trace?.traceId);
         }
     }
 

@@ -47,6 +47,7 @@ lobotomy-confirm = Kirim /lobotomy confirm untuk mereset sesi dan menghapus file
 lobotomy-reset-failed = Tidak dapat menghapus file workspace; sesi tidak direset.
 session-reset = Sesi direset.
 reply-failed = Tidak dapat membuat balasan. Silakan coba lagi.
+reply-content-filter = filter nggak ngizinin aku jawab… 1984
 reply-training-denied = OpenCode Go memblokir model ini karena model tersebut dilatih dengan data permintaan. Pilih model yang tidak ditandai sebagai pelatihan di pengaturan.
 trace-usage = Balas salah satu pesan saya dengan /trace.
 trace-missing = Tidak ada trace yang tercatat untuk balasan itu.
