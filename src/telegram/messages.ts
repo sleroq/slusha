@@ -110,10 +110,12 @@ export type PreviewSource =
     { kind: PreviewKind; files: MediaFile[] } | { kind: 'custom emoji'; customEmojiId: string };
 
 export const previewEdge = 768;
+// Telegram's common photo sizes jump from 320 to 800, then 1280.
+export const photoEdge = 1280;
 
-function photoPreview(sizes: z.infer<typeof photos> | undefined) {
+function photoPreview(sizes: z.infer<typeof photos> | undefined, edge = previewEdge) {
     return (
-        sizes?.findLast(({ width, height }) => Math.max(width ?? 0, height ?? 0) <= previewEdge) ??
+        sizes?.findLast(({ width, height }) => Math.max(width ?? 0, height ?? 0) <= edge) ??
         sizes?.[0]
     );
 }
@@ -173,7 +175,7 @@ function customEmojiPreviews(message: MediaMessage): PreviewSource[] {
 
 export function previewSources(message: MediaMessage): PreviewSource[] {
     if (message.sticker) return stickerPreview(message.sticker);
-    if (message.photo?.length) return files('photo', photoPreview(message.photo));
+    if (message.photo?.length) return files('photo', photoPreview(message.photo, photoEdge));
     if (message.animation)
         return files('animation', message.animation.thumbnail, message.animation);
     if (message.video)

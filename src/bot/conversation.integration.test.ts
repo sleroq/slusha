@@ -1827,6 +1827,7 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
         try {
             const app = await appFixture({}, 1000, tracing);
             try {
+                app.imageModels.clear();
                 const bob = { id: 43, is_bot: false, first_name: 'Bob' };
                 const target = { scope: 'chat', chatId: group.id } as const;
                 await app.settings.setOption(target, 'randomReplyProbability', 0);
@@ -2504,7 +2505,7 @@ test.skipIf(!databaseUrl)(
                 '-f',
                 'lavfi',
                 '-i',
-                'color=red:s=1200x800:d=0.1',
+                `color=red:s=${format === 'mjpeg' ? '1280x1260' : '1200x800'}:d=0.1`,
                 '-frames:v',
                 '1',
                 '-f',
@@ -2539,14 +2540,49 @@ test.skipIf(!databaseUrl)(
             { preconnect: originalFetch.preconnect },
         );
         try {
+            const oldPhoto = {
+                ...message(40, '', privateChat, 1),
+                text: undefined,
+                caption: 'old screenshot',
+                photo: [{ file_id: 'image', file_unique_id: 'y', width: 1280, height: 1260 }],
+                reply_to_message: undefined,
+            };
             const cases: {
                 message: Partial<NonNullable<Update['message']>>;
+                protectedReply?: boolean;
                 file?: string;
                 kind?: string;
                 lookup?: boolean;
                 text?: string;
                 textModel?: boolean;
             }[] = [
+                {
+                    message: {
+                        photo: [
+                            { file_id: 'small', file_unique_id: 's', width: 90, height: 89 },
+                            { file_id: 'thumb', file_unique_id: 'm', width: 320, height: 315 },
+                            { file_id: 'medium', file_unique_id: 'x', width: 800, height: 787 },
+                            { file_id: 'image', file_unique_id: 'y', width: 1280, height: 1260 },
+                        ],
+                    },
+                    file: 'image',
+                    kind: 'photo',
+                },
+                {
+                    message: { text: 'Read this', reply_to_message: oldPhoto },
+                    file: 'image',
+                    kind: 'photo (m40)',
+                    text: 'Reply context [m40] Alice: old screenshot',
+                },
+                {
+                    message: { text: 'Read this', reply_to_message: oldPhoto },
+                    protectedReply: true,
+                },
+                {
+                    message: { text: 'Read this', reply_to_message: oldPhoto },
+                    textModel: true,
+                    text: 'Reply context [m40] Alice: old screenshot',
+                },
                 {
                     message: {
                         document: {
@@ -2676,8 +2712,18 @@ test.skipIf(!databaseUrl)(
                 },
             ];
             for (const scenario of cases) {
-                await withApp(async ({ faux, processUpdate, telegram, imageModels }) => {
+                await withApp(async ({ db, faux, processUpdate, telegram, imageModels }) => {
                     if (scenario.textModel) imageModels.clear();
+                    if (scenario.protectedReply) {
+                        await db.insert(events).values({
+                            chatId: privateChat.id,
+                            messageId: oldPhoto.message_id,
+                            kind: 'message',
+                            payload: oldPhoto,
+                            optedOut: true,
+                            occurredAt: new Date(1000),
+                        });
+                    }
                     telegram.files = [];
                     telegram.customEmojiRequests = [];
 
@@ -2698,6 +2744,7 @@ test.skipIf(!databaseUrl)(
                         scenario.lookup ? [['custom']] : [],
                     );
                     if (scenario.text) expect(context).toContain(scenario.text);
+                    if (scenario.protectedReply) expect(context).not.toContain('old screenshot');
                     const preview = context.match(
                         /"data":"([^"]+)","mimeType":"image\/(png|jpeg)"/,
                     );
@@ -2713,6 +2760,7 @@ test.skipIf(!databaseUrl)(
                     const bytes = Buffer.from(preview![1]!, 'base64');
                     if (
                         scenario.file === 'video' ||
+                        scenario.kind?.startsWith('photo') ||
                         scenario.kind === 'animated sticker' ||
                         scenario.kind === 'document thumbnail'
                     ) {

@@ -16,6 +16,7 @@ import {
     formatEventWithReply,
     hiddenEditedMessage,
     isCommand,
+    messageRef,
     storedMessage,
     visibleEvents,
     visibleReplySources,
@@ -89,17 +90,30 @@ export function createContext(options: {
             );
     }
 
-    function eventPreviews(event: Event, model: string) {
-        return event.kind === 'message' && options.imageModels.has(model)
-            ? previewSources(storedMessage.parse(event.payload))
-            : [];
+    function eventPreviews(
+        event: Event,
+        model: string,
+        replies: Awaited<ReturnType<typeof visibleReplySources>>,
+    ) {
+        if (event.kind !== 'message' || !options.imageModels.has(model)) return [];
+        const own = previewSources(storedMessage.parse(event.payload));
+        const target = replies.get(event)?.source;
+        if (!target) return own;
+        // Keep the new message's attachments last so they win when slots are limited.
+        const quoted = previewSources(target).map((source) => ({
+            ...source,
+            replyTo: target.message_id,
+        }));
+        return [...quoted, ...own];
     }
 
     async function contextMedia(text: string, sources: PreviewSource[]) {
         if (!sources.length) return { text };
         const loaded = await previews.load(sources);
         if (!loaded.length) return { images: [], text: `${text}\n[Image preview unavailable.]` };
-        const kinds = loaded.map(({ kind }) => kind).join(', ');
+        const kinds = loaded
+            .map(({ kind, replyTo }) => (replyTo ? `${kind} (${messageRef(replyTo)})` : kind))
+            .join(', ');
         return {
             images: loaded.map(({ image }) => image),
             text: `${text}\n[Telegram previews (still images, in order): ${kinds}]`,
@@ -168,7 +182,7 @@ export function createContext(options: {
                 (row.kind === 'bot_message'
                     ? formatEvent(row, stickerLabels)
                     : await formatEventWithReply(db, row, stickerLabels, replySources));
-            const candidateSources = imageSlots > 0 ? eventPreviews(row, model) : [];
+            const candidateSources = imageSlots > 0 ? eventPreviews(row, model, replySources) : [];
             const sources = candidateSources.slice(
                 Math.max(0, candidateSources.length - imageSlots),
             );
@@ -323,7 +337,8 @@ export function createContext(options: {
     ) {
         const { model } = effective;
         const imageLimit = isPrivate ? Number.POSITIVE_INFINITY : maxGroupAttachments;
-        const currentSources = eventPreviews(event, model).slice(-imageLimit);
+        const replySources = await visibleReplySources(db, [event]);
+        const currentSources = eventPreviews(event, model, replySources).slice(-imageLimit);
         const historyImageSlots = imageLimit - currentSources.length;
         const cursor = await completePendingReset(key, await ensureCursor(key));
         await redactHidden(key, `reconcile:${eventRequestId(event)}`);
@@ -338,7 +353,7 @@ export function createContext(options: {
             historyImageSlots,
         );
         await syncPriorEvents(key, current, checkpoint, event, model, historyImageSlots);
-        return { generation: current.generation, currentSources };
+        return { generation: current.generation, currentSources, replySources };
     }
 
     return { ensureCursor, resetConversation, prepare, contextMedia, characterReminderDue };

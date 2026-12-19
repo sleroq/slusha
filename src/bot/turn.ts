@@ -167,7 +167,7 @@ export function createTurn(options: {
         if (!business && !dmOnly && !(await delivery.canSend(key.chatId))) return;
 
         const { model } = effective;
-        const { generation, currentSources } = await context.prepare(
+        const { generation, currentSources, replySources } = await context.prepare(
             key,
             event,
             effective,
@@ -192,7 +192,7 @@ export function createTurn(options: {
             : undefined;
         let text = reminder
             ? `Scheduled reminder triggered (not a new Telegram message).\n${JSON.stringify({ id: event.reminderId, text: reminder.text, dueAt: reminder.dueAt, sourceRef: reminder.sourceRef })}\nExecute the task now. For an ordinary reminder, use tools.send_reply ${reminder.sourceRef ? 'with the supplied reply reference' : 'without a reply reference'}; do not merely confirm or reschedule.`
-            : await formatEventWithReply(db, event, stickerLabels);
+            : await formatEventWithReply(db, event, stickerLabels, replySources);
         if (isCommentThread) text = `[Telegram comment thread]\n${text}`;
         if (fromGroup)
             text = `The latest group request is DM-only. tools.send_reply delivers to the requester in private; do not react in the group. For a reminder, schedule it with self-contained text and confirm privately.\n${text}`;

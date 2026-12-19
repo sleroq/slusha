@@ -1,5 +1,5 @@
 import { GrammyError, type Api } from 'grammy';
-import { previewEdge, stickerPreview, type PreviewSource } from './messages';
+import { photoEdge, previewEdge, stickerPreview, type PreviewSource } from './messages';
 
 const maxFileBytes = 20 * 1024 * 1024;
 const maxPreviews = 10;
@@ -18,7 +18,7 @@ async function available<T>(request: Promise<T>) {
     }
 }
 
-async function imageFrame(bytes: Uint8Array, video: boolean) {
+async function imageFrame(bytes: Uint8Array, video: boolean, edge: number) {
     const process = Bun.spawn(
         [
             'ffmpeg',
@@ -43,7 +43,7 @@ async function imageFrame(bytes: Uint8Array, video: boolean) {
             '-frames:v',
             '1',
             '-vf',
-            `scale=w='min(${previewEdge},iw)':h='min(${previewEdge},ih)':force_original_aspect_ratio=decrease${video ? '' : ',format=rgba'}`,
+            `scale=w='min(${edge},iw)':h='min(${edge},ih)':force_original_aspect_ratio=decrease${video ? '' : ',format=rgba'}`,
             '-threads',
             '1',
             '-c:v',
@@ -104,7 +104,7 @@ export function createTelegramPreviews({
 
     async function download(
         source: { file_id: string; width?: number; height?: number },
-        video: boolean,
+        kind: PreviewSource['kind'],
     ) {
         const file = await available(api.getFile(source.file_id));
         if (!file?.file_path || (file.file_size ?? 0) > maxFileBytes) return undefined;
@@ -130,18 +130,22 @@ export function createTelegramPreviews({
         }
         const bytes = await readBoundedBytes(response);
         if (!bytes) return undefined;
+        const edge = kind === 'photo' ? photoEdge : previewEdge;
         if (
             bytes[0] === 0xff &&
             bytes[1] === 0xd8 &&
             source.width &&
             source.height &&
-            Math.max(source.width, source.height) <= previewEdge
+            Math.max(source.width, source.height) <= edge
         )
             return { data: Buffer.from(bytes).toString('base64'), mimeType: 'image/jpeg' };
-        return imageFrame(bytes, video);
+        const video = ['video', 'video note', 'video file', 'video sticker', 'animation'].includes(
+            kind,
+        );
+        return imageFrame(bytes, video, edge);
     }
 
-    async function load(sources: PreviewSource[]) {
+    async function load(sources: (PreviewSource & { replyTo?: number })[]) {
         const selected = sources.slice(0, maxPreviews);
         const ids = [
             ...new Set(
@@ -166,21 +170,9 @@ export function createTelegramPreviews({
                 for (const file of files ?? []) {
                     if ((file.file_size ?? 0) > maxFileBytes) continue;
                     if (!cache.has(file.file_id))
-                        cache.set(
-                            file.file_id,
-                            download(
-                                file,
-                                [
-                                    'video',
-                                    'video note',
-                                    'video file',
-                                    'video sticker',
-                                    'animation',
-                                ].includes(source.kind),
-                            ),
-                        );
+                        cache.set(file.file_id, download(file, source.kind));
                     const image = await cache.get(file.file_id);
-                    if (image) return { kind: source.kind, image };
+                    if (image) return { kind: source.kind, image, replyTo: source.replyTo };
                 }
             }),
         );
