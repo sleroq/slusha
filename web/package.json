@@ -24,7 +24,7 @@
         "@solidjs/diagnostics": "2.0.5",
         "@types/node": "^26.6.12",
         "@playwright/test": "1.66.0",
-        "typescript": "^7.0.2",
-        "vite": "^8.4.4"
+        "typescript": "^7.1.2",
+        "vite": "^8.4.5"
     }
 }
