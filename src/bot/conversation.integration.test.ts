@@ -1906,6 +1906,9 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
                 expect(history).toContain(
                     'Reply context [m40] Bob: 🧪 pick or **pick** this\n[Telegram attachment: video {"durationSeconds":1,"width":320,"height":180}]',
                 );
+                expect(history).toContain(
+                    '[m3] Bob (reply to unavailable message): visible history sentinel',
+                );
                 expect(history).not.toContain('opted-out sentinel');
             } finally {
                 await app.close();
@@ -1956,7 +1959,7 @@ return ['raw codemode', 'result sentinel'].join(' ');`;
         );
         expect(inputs[0]).toContainEqual({
             role: 'user',
-            content: expect.stringContaining('visible history sentinel'),
+            content: '[m3] Bob (reply to unavailable message): visible history sentinel',
         });
         expect(inputs[0]).toContainEqual({
             role: 'user',

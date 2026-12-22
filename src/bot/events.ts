@@ -330,7 +330,11 @@ function replyTarget(message: z.infer<typeof storedMessage>, topicId: number) {
     return source;
 }
 
-export function formatEvent(event: Event, stickerLabels?: ReadonlyMap<string, StickerLabel>) {
+export function formatEvent(
+    event: Event,
+    stickerLabels?: ReadonlyMap<string, StickerLabel>,
+    replyAvailable = true,
+) {
     if (event.kind === 'chat_event') {
         const { telegramSummary } = z.object({ telegramSummary: z.string() }).parse(event.payload);
         const ref = event.messageId === null ? '' : ` [${messageRef(event.messageId)}]`;
@@ -353,7 +357,8 @@ export function formatEvent(event: Event, stickerLabels?: ReadonlyMap<string, St
     }
     const message = storedMessage.parse(event.payload);
     const parent = replyTarget(message, event.topicId);
-    const reply = parent ? ` (reply to ${messageRef(parent.message_id)})` : '';
+    const target = parent && replyAvailable ? messageRef(parent.message_id) : 'unavailable message';
+    const reply = parent ? ` (reply to ${target})` : '';
     const text = messageDescription(message, stickerLabels);
     return `[${messageRef(message.message_id)}] ${messageAttribution(message)}${reply}: ${text}`;
 }
@@ -486,8 +491,8 @@ export async function formatEventWithReply(
     stickerLabels?: ReadonlyMap<string, StickerLabel>,
     replySources?: ReadonlyMap<Event, ReplySource>,
 ) {
-    const line = formatEvent(event, stickerLabels);
     const reply = replySources ? replySources.get(event) : await visibleReplySource(db, event);
+    const line = formatEvent(event, stickerLabels, reply !== undefined);
     if (!reply) return line;
     const { source, quote } = reply;
     let text = messageText(source);
@@ -513,7 +518,10 @@ export async function formatHistoryEvent(
     replySources?: ReadonlyMap<Event, ReplySource>,
 ) {
     const stamp = event.occurredAt.toISOString().slice(0, 16).replace('T', ' ');
-    return `[${stamp}Z] ${await formatEventWithReply(db, event, stickerLabels, replySources)}`;
+    const line = replySources
+        ? await formatEventWithReply(db, event, stickerLabels, replySources)
+        : formatEvent(event, stickerLabels);
+    return `[${stamp}Z] ${line}`;
 }
 
 type ContextCandidate = { row: Event; summary?: { text: string; sourceEventIds: number[] } };

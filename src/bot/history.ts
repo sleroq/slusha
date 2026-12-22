@@ -147,7 +147,7 @@ export async function searchHistory(db: Db, key: AgentKey, input: HistoryQuery):
         // reply snapshot here: its original may be outside the visible scope.
         const lines = await Promise.all(
             rows.map(async (row) => {
-                const line = await formatHistoryEvent(db, row, labels, new Map());
+                const line = await formatHistoryEvent(db, row, labels);
                 const parent = inferredParents.get(row.messageId);
                 return parent === undefined
                     ? line
