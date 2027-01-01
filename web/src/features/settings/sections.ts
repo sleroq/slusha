@@ -21,6 +21,7 @@ export const sections = [
             'ai.characterNamesModel',
             'ai.characterNamesReasoningLevel',
             'ai.stickerDescriptionModel',
+            'ai.transcriptionModel',
         ],
     },
     {
@@ -84,6 +85,7 @@ const fieldLabels = new Map(
         'ai.reasoningLevel': 'Reasoning level',
         'ai.characterNamesModel': 'Character name model',
         'ai.characterNamesReasoningLevel': 'Character name reasoning level',
+        'ai.transcriptionModel': 'Transcription model',
         'ai.stickerDescriptionModel': 'Sticker description model',
         'ai.contextRotationPercent': 'Context rotation threshold',
         'ai.historyRebuildEvents': 'Events to keep when rebuilding context',

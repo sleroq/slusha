@@ -32,6 +32,7 @@ const adminOnlyTestValues = {
     'ai.model': 'c',
     'ai.characterNamesModel': 'c',
     'ai.stickerDescriptionModel': 'c',
+    'ai.transcriptionModel': 'c',
     'ai.reasoningLevel': 'high',
     'ai.characterNamesReasoningLevel': 'max',
     'ai.prompt': 'Character prompt',
@@ -96,7 +97,9 @@ test.skipIf(!databaseUrl)(
                 cost: { total: 0.0625 },
             });
 
+            let audioModels = ['c'];
             const settings = createSettings(db, {
+                audioModels: () => audioModels,
                 models: ['a', 'b', 'c'],
                 imageModels: ['a', 'c'],
                 defaultModel: 'a',
@@ -591,7 +594,14 @@ test.skipIf(!databaseUrl)(
             const reasoningFields = configResponseSchema.parse(await reasoning.json()).fields;
             for (const key of modelKeys) {
                 const field = reasoningFields.find((item) => item.key === key);
-                if (key === 'ai.stickerDescriptionModel') {
+                if (key === 'ai.transcriptionModel') {
+                    expect(field).toMatchObject({
+                        writable: true,
+                        value: 'mimo-v2.6-flash',
+                        options: ['c'],
+                        optionLabels: { c: modelDisplay.optionLabels.c },
+                    });
+                } else if (key === 'ai.stickerDescriptionModel') {
                     expect(field).toMatchObject({
                         writable: true,
                         options: ['a', 'c'],
@@ -636,6 +646,26 @@ test.skipIf(!databaseUrl)(
                 ).status,
             ).toBe(200);
             expect((await settings.resolve(-1, 99))['ai.stickerDescriptionModel']).toBe('c');
+            function setTranscriptionModel(value: string) {
+                return request(
+                    'PUT',
+                    '',
+                    {
+                        scope: 'global',
+                        operations: [{ key: 'ai.transcriptionModel', value }],
+                    },
+                    botAdminAuth,
+                );
+            }
+            expect((await setTranscriptionModel('b')).status).toBe(400);
+            audioModels = ['b'];
+            expect((await setTranscriptionModel('b')).status).toBe(200);
+            expect((await settings.resolve(-1, 99))['ai.transcriptionModel']).toBe('b');
+            audioModels = ['c'];
+            expect(settings.audioModels).toEqual(['c']);
+            expect((await settings.read({ scope: 'global' }, 'ai.transcriptionModel')).value).toBe(
+                'mimo-v2.6-flash',
+            );
             expect(
                 reasoningFields.find((field) => field.key === 'ai.reasoningLevel'),
             ).toMatchObject({

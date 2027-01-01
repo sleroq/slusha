@@ -13,7 +13,7 @@ test('refreshes models, media, prices and training flags from OpenCode Go, retai
                 id: 'deepseek-v4.1-flash',
                 name: 'DeepSeek V4.1 Flash',
                 type: 'chat',
-                modalities: { input: ['text', 'image/png', 'image/jpeg'] },
+                modalities: { input: ['text', 'image/png', 'image/jpeg', 'audio'] },
                 capabilities: { tools: { supported: true }, reasoning: { supported: true } },
                 limit: { context: 1_000_000, output: 384_000 },
                 cost: { text: { input: { price: 0.15 }, output: { price: 0.6 } } },
@@ -42,7 +42,7 @@ test('refreshes models, media, prices and training flags from OpenCode Go, retai
                 id: 'brand-new-multimodal',
                 name: 'Brand New Multimodal',
                 type: 'chat',
-                modalities: { input: ['text', 'image/webp', 'video/mp4'] },
+                modalities: { input: ['text', 'image/webp', 'video/mp4', 'audio/ogg'] },
                 capabilities: { tools: { supported: true }, reasoning: { supported: true } },
                 limit: { context: 512_000, output: 64_000 },
                 cost: { text: { input: { price: 0, cache: { read: 0.1 } }, output: { price: 4 } } },
@@ -62,8 +62,9 @@ test('refreshes models, media, prices and training flags from OpenCode Go, retai
             },
             {
                 id: 'gemini-decision-1',
+                api: { 'chat-completions': {} },
                 type: 'decision',
-                modalities: { input: ['text', 'image/png'] },
+                modalities: { input: ['text', 'image/png', 'audio'] },
                 capabilities: { tools: { supported: false } },
             },
         ],
@@ -89,7 +90,9 @@ test('refreshes models, media, prices and training flags from OpenCode Go, retai
             ttlMs: 60_000,
         });
 
+        const audio = catalog.audioModels;
         await catalog.refresh();
+        expect([...audio]).toEqual(['deepseek-v4.1-flash']);
         expect(requests).toBe(1);
         expect(authHeaders).toEqual(['Bearer secret-token']);
         expect(catalog.modelIds()).toEqual([
@@ -103,7 +106,7 @@ test('refreshes models, media, prices and training flags from OpenCode Go, retai
         const display = catalog.optionDisplay();
         expect(display).toEqual({
             optionLabels: {
-                'deepseek-v4.1-flash': 'deepseek-v4.1-flash 🖼',
+                'deepseek-v4.1-flash': 'deepseek-v4.1-flash 🖼 🎤',
                 'deepseek-v4-pro': 'deepseek-v4-pro',
                 'brand-new-multimodal': 'brand-new-multimodal 🖼 🎬 — Trains on request data',
             },
@@ -133,11 +136,17 @@ test('refreshes models, media, prices and training flags from OpenCode Go, retai
         await catalog.refresh(true);
         expect(requests).toBe(2);
         expect(catalog.optionDisplay()).toEqual(display);
+        expect([...audio]).toEqual(['deepseek-v4.1-flash']);
         expect(catalog.modelIds()).toEqual([
             'deepseek-v4.1-flash',
             'deepseek-v4-pro',
             'brand-new-multimodal',
         ]);
+
+        status = 200;
+        payload.data = payload.data.filter(({ id }) => id === 'deepseek-v4-pro');
+        await catalog.refresh(true);
+        expect(audio.size).toBe(0);
     } finally {
         await server.stop(true);
     }

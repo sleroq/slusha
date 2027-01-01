@@ -22,6 +22,7 @@ test('group model requests keep only the five newest attachments and retain olde
     const sessions = await createAgentSessions({
         storage: new MemoryStorage(),
         models,
+        supportsAudio: (id) => id === 'vision',
         actions: {
             async reply() {},
             async react() {},
@@ -79,6 +80,8 @@ test('group model requests keep only the five newest attachments and retain olde
             expect(run.settlement.status).toBe('done');
             const expected = (chatId === -123 ? images.slice(-5) : images).map(({ data }) => data);
             expect(requests).toEqual([expected, expected]);
+            expect(await sessions.shouldRotate(key, 'text-only', 100)).toBe(true);
+            expect(await sessions.shouldRotate(key, 'text-only', 100, false)).toBe(false);
             faux.setResponses([
                 ({ messages }) => {
                     expect(inspect(messages)).toEqual([]);

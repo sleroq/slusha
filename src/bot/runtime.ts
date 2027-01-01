@@ -66,6 +66,7 @@ export async function openBotRuntime(options: RuntimeOptions) {
         storage,
         models,
         skills: settings.skills,
+        supportsAudio: (id) => settings.audioModels.includes(id),
         readAgentFile: (key) => sandbox.readAgentFile(key),
         availableStickers: stickers ? (key) => stickers.palette(key.chatId) : undefined,
         actions: {

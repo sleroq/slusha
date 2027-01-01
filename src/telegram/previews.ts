@@ -102,10 +102,8 @@ export function createTelegramPreviews({
         return Buffer.concat(chunks);
     }
 
-    async function download(
-        source: { file_id: string; width?: number; height?: number },
-        kind: PreviewSource['kind'],
-    ) {
+    async function downloadBytes(source: { file_id: string; file_size?: number }) {
+        if ((source.file_size ?? 0) > maxFileBytes) return undefined;
         const file = await available(api.getFile(source.file_id));
         if (!file?.file_path || (file.file_size ?? 0) > maxFileBytes) return undefined;
         let response: Response;
@@ -128,7 +126,23 @@ export function createTelegramPreviews({
             await response.body?.cancel();
             throw new Error(`Could not download Telegram preview (HTTP ${response.status})`);
         }
-        const bytes = await readBoundedBytes(response);
+        return readBoundedBytes(response);
+    }
+
+    async function voice(source: { file_id: string; file_size?: number; mime_type?: string }) {
+        const mime = source.mime_type?.split(';')[0]?.trim().toLowerCase();
+        if (mime && mime !== 'audio/ogg' && mime !== 'application/ogg') return undefined;
+        // Both Telegram API and stream errors may include credentials.
+        const bytes = await downloadBytes(source).catch(() => undefined);
+        if (!bytes || Buffer.from(bytes.subarray(0, 4)).toString() !== 'OggS') return undefined;
+        return { mimeType: 'audio/ogg', data: Buffer.from(bytes).toString('base64') };
+    }
+
+    async function download(
+        source: { file_id: string; width?: number; height?: number },
+        kind: PreviewSource['kind'],
+    ) {
+        const bytes = await downloadBytes(source);
         if (!bytes) return undefined;
         const edge = kind === 'photo' ? photoEdge : previewEdge;
         if (
@@ -179,5 +193,5 @@ export function createTelegramPreviews({
 
         return previews.filter((preview) => preview !== undefined);
     }
-    return { load };
+    return { load, voice };
 }

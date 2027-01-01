@@ -3,6 +3,7 @@ import type { BotCommand, LanguageCode } from 'grammy/types';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { createOpenCodeCatalog } from './agent/models';
+import { createTranscriber } from './agent/transcribe';
 import { loadBundledSkills } from './agent/skills';
 import { scheduleBackups } from './backup';
 import { createBudgets } from './bot/budget';
@@ -145,6 +146,7 @@ const settings = createSettings(db, {
     bundledSkills: await loadBundledSkills(),
     models: () => catalog.modelIds(),
     imageModels: () => [...catalog.imageModels],
+    audioModels: () => [...catalog.audioModels],
     defaultModel,
     defaultStickerDescriptionModel: process.env.DEFAULT_STICKER_DESCRIPTION_MODEL,
     defaultWhitelistEnabled,
@@ -187,6 +189,7 @@ const { sessions, processUpdate, recovery, storage } = await openBotRuntime({
     characters,
     stickers,
     imageModels,
+    transcribe: createTranscriber({ models, audioModels: catalog.audioModels, budgets }),
     adminIds,
     groupReplyAgeMs: maxGroupAgeSeconds === undefined ? undefined : maxGroupAgeSeconds * 1000,
     lookupTrace: tracing.lookupTrace,

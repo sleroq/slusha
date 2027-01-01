@@ -274,7 +274,12 @@ export function createConfigHandler({
         }
         function modelSettings(): SelectField[] {
             const models = settings.models;
-            const imageModels = settings.imageModels;
+            const modelOptions = {
+                'ai.model': models,
+                'ai.characterNamesModel': models,
+                'ai.stickerDescriptionModel': settings.imageModels,
+                'ai.transcriptionModel': [...settings.audioModels],
+            };
             const display = modelDisplay?.();
             const optionsByModel = Object.fromEntries(
                 models.map((id) => {
@@ -322,7 +327,7 @@ export function createConfigHandler({
 
             return [
                 ...modelKeys.map((key): SelectField => {
-                    const options = key === 'ai.stickerDescriptionModel' ? imageModels : models;
+                    const options = modelOptions[key];
                     return {
                         ...field(key),
                         kind: 'select',

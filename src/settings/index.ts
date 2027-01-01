@@ -19,6 +19,7 @@ export type SettingsScope =
 type SettingsOptions = {
     models: readonly string[] | (() => readonly string[]);
     imageModels?: readonly string[] | (() => readonly string[]);
+    audioModels?: readonly string[] | (() => readonly string[]);
     defaultModel: string;
     defaultStickerDescriptionModel?: string;
     defaultWhitelistEnabled?: boolean;
@@ -107,6 +108,7 @@ const configKeys = [
     'ai.characterNamesModel',
     'ai.characterNamesReasoningLevel',
     'ai.stickerDescriptionModel',
+    'ai.transcriptionModel',
     ...promptKeys,
     'ai.businessInstructions',
     'ai.businessReplyDelaySeconds',
@@ -148,6 +150,7 @@ const names = [
 function createSettingSchema(
     availableModels: () => string[],
     availableImageModels: () => string[],
+    availableAudioModels: () => readonly string[],
 ) {
     const model = z.string().refine((id) => availableModels().includes(id), 'Invalid model');
     const phrases = z.array(z.string().trim().min(1).max(256)).max(256);
@@ -158,6 +161,9 @@ function createSettingSchema(
         'ai.reasoningLevel': reasoningLevelSchema,
         'ai.characterNamesModel': model,
         'ai.characterNamesReasoningLevel': reasoningLevelSchema,
+        'ai.transcriptionModel': z
+            .string()
+            .refine((id) => availableAudioModels().includes(id), 'Invalid model'),
         'ai.stickerDescriptionModel': z
             .string()
             .refine(
@@ -215,6 +221,14 @@ export function createSettings(db: Db, options: SettingsOptions) {
             ? [...options.imageModels()]
             : [...options.imageModels];
     }
+    function availableAudioModels(): readonly string[] {
+        const audio =
+            typeof options.audioModels === 'function'
+                ? options.audioModels()
+                : (options.audioModels ?? []);
+        const models = availableModels();
+        return audio.filter((id) => models.includes(id));
+    }
     if (!availableModels().includes(options.defaultModel))
         throw new Error('Default model is not available');
     const initialImageModels = availableImageModels();
@@ -228,7 +242,11 @@ export function createSettings(db: Db, options: SettingsOptions) {
         !initialImageModels.includes(options.defaultStickerDescriptionModel)
     )
         throw new Error('Default sticker description model is not available');
-    const settingSchema = createSettingSchema(availableModels, availableImageModels);
+    const settingSchema = createSettingSchema(
+        availableModels,
+        availableImageModels,
+        availableAudioModels,
+    );
     const parsedDefaultAllowedChatIds = settingSchema.shape.allowedChatIds.parse(
         options.defaultAllowedChatIds ?? [],
     );
@@ -238,6 +256,7 @@ export function createSettings(db: Db, options: SettingsOptions) {
         'ai.characterNamesModel': options.defaultModel,
         'ai.characterNamesReasoningLevel': 'low',
         'ai.stickerDescriptionModel': defaultStickerDescriptionModel,
+        'ai.transcriptionModel': 'mimo-v2.6-flash',
         ...promptDefaults,
         'ai.businessInstructions': '',
         'ai.businessReplyDelaySeconds': 40,
@@ -505,6 +524,9 @@ export function createSettings(db: Db, options: SettingsOptions) {
         },
         get imageModels() {
             return availableImageModels();
+        },
+        get audioModels() {
+            return availableAudioModels();
         },
         skills: { bundled, readOverrides: readSkillOverrides } satisfies SkillSource,
         skillFields,

@@ -7,6 +7,7 @@ export const modelKeys = [
     'ai.model',
     'ai.characterNamesModel',
     'ai.stickerDescriptionModel',
+    'ai.transcriptionModel',
 ] as const;
 export type ModelKey = (typeof modelKeys)[number];
 

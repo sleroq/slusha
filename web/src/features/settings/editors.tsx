@@ -103,6 +103,7 @@ export function PersonalView(props: {
         'ai.characterNamesModel',
         'ai.characterNamesReasoningLevel',
         'ai.stickerDescriptionModel',
+        'ai.transcriptionModel',
     ];
     const otherSettingGroups = [
         ['locale', 'hateMode'],
@@ -508,6 +509,11 @@ function SettingField(props: {
             </div>
             <Show when={props.reset}>
                 <p class="reset-pending">This setting will be reset when you save.</p>
+            </Show>
+            <Show when={props.field.key === 'ai.transcriptionModel'}>
+                <p class="hint">
+                    Transcribes voice messages unless the chat model accepts audio directly.
+                </p>
             </Show>
             <Show when={props.field.key === 'ai.businessInstructions'}>
                 <p class="hint" id="business-instructions-help">

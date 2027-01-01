@@ -146,8 +146,9 @@ export function createTurn(options: {
             if (isPrivate || dmOnly) await rememberDelivery(db, destination, sent, traceId);
             else await recordReplyTraces(db, destination.chatId, [sent.message_id], traceId);
         }
-        const budget = await options.budgets.status(key.chatId, userId);
-        if (budget.user === 0 || budget.chat === 0) {
+        async function budgetAvailable() {
+            const budget = await options.budgets.status(key.chatId, userId);
+            if (budget.user !== 0 && budget.chat !== 0) return true;
             await maybeNotifyBudgetExhausted(
                 key,
                 business?.ownerChatId ?? key.chatId,
@@ -157,8 +158,9 @@ export function createTurn(options: {
                 dmOnly || Boolean(business),
                 notice,
             );
-            return;
+            return false;
         }
+        if (!(await budgetAvailable())) return;
         if (business?.canReadMessages && event.messageId !== null) {
             await api
                 .readBusinessMessage(business.connectionId, business.peerChatId, event.messageId)
@@ -167,13 +169,10 @@ export function createTurn(options: {
         if (!business && !dmOnly && !(await delivery.canSend(key.chatId))) return;
 
         const { model } = effective;
-        const { generation, currentSources, replySources } = await context.prepare(
-            key,
-            event,
-            effective,
-            isPrivate,
-            trigger,
-        );
+        const { generation, currentMedia, replySources, transcriptionAttempted } =
+            await context.prepare(key, event, effective, isPrivate, trigger, userId);
+
+        if (transcriptionAttempted && !(await budgetAvailable())) return;
 
         const isCommentThread =
             key.topicId !== 0 && message !== undefined && !message.is_topic_message;
@@ -204,7 +203,7 @@ export function createTurn(options: {
         if (links.length > 0) {
             text += `\nAvailable link references for tools.read_link (use only when needed): ${JSON.stringify(links)}`;
         }
-        const content = await context.contextMedia(text, currentSources);
+        const content = await context.contextMedia(text, currentMedia);
         await runs.reconcile(key, await sessions.usage(key));
         await runs.start(key, event.id);
         const reasoningLevel = effective['ai.reasoningLevel'];

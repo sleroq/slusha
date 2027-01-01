@@ -989,9 +989,7 @@ test('native modal back works and browser scope navigation is blocked during sav
     await expect(input).toBeEnabled();
 });
 
-test('sticker description model selector shows only vision models and saves changes', async ({
-    page,
-}) => {
+test('media model selectors show supported models and save changes', async ({ page }) => {
     const savedOperations: unknown[] = [];
     const visionConfig: ConfigResponse = {
         ...personal,
@@ -1006,6 +1004,14 @@ test('sticker description model selector shows only vision models and saves chan
                     'vision-pro': 'vision-pro 🖼',
                 },
                 value: 'text-only',
+                overridden: false,
+                writable: true,
+            },
+            {
+                key: 'ai.transcriptionModel',
+                kind: 'select',
+                options: ['mimo-v2.6-flash', 'voice-pro'],
+                value: 'mimo-v2.6-flash',
                 overridden: false,
                 writable: true,
             },
@@ -1030,9 +1036,11 @@ test('sticker description model selector shows only vision models and saves chan
             const body = route.request().postDataJSON() as { operations?: unknown[] };
             savedOperations.push(...(body.operations ?? []));
             const updatedFields = visionConfig.fields.map((field) =>
-                field.key === 'ai.stickerDescriptionModel'
-                    ? { ...field, value: 'vision-pro', overridden: true }
-                    : field,
+                field.key === 'ai.transcriptionModel'
+                    ? { ...field, value: 'voice-pro', overridden: true }
+                    : field.key === 'ai.stickerDescriptionModel'
+                      ? { ...field, value: 'vision-pro', overridden: true }
+                      : field,
             );
             await route.fulfill({ json: { ...visionConfig, fields: updatedFields } });
             return;
@@ -1041,6 +1049,10 @@ test('sticker description model selector shows only vision models and saves chan
     });
 
     await harness(page);
+    await expect(page.getByText(/unless the chat model accepts audio directly/)).toBeVisible();
+    await page.getByRole('button', { name: 'Transcription model' }).click();
+    await expect(page.getByRole('button', { name: 'text-only' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'voice-pro' }).click();
     const picker = page.getByRole('button', { name: 'Sticker description model' });
     await expect(picker).toContainText('vision-fast 🖼');
     await picker.click();
@@ -1053,5 +1065,8 @@ test('sticker description model selector shows only vision models and saves chan
     await nativeMain(page);
     await expect
         .poll(() => savedOperations)
-        .toEqual([{ key: 'ai.stickerDescriptionModel', value: 'vision-pro' }]);
+        .toEqual([
+            { key: 'ai.transcriptionModel', value: 'voice-pro' },
+            { key: 'ai.stickerDescriptionModel', value: 'vision-pro' },
+        ]);
 });

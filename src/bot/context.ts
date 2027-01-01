@@ -1,5 +1,6 @@
 import { and, eq, gt, gte, inArray, lt, ne, or } from 'drizzle-orm';
 import { maxGroupAttachments, type AgentEvent, type AgentKey, type AgentSessions } from '../agent';
+import type { Transcribe } from '../agent/transcribe';
 import type { Db } from '../db/client';
 import { conversations, events } from '../db/schema';
 import { maxHistoryRebuildEvents, type Settings } from '../settings';
@@ -22,6 +23,7 @@ import {
     visibleReplySources,
     type Event,
 } from './events';
+import { createVoices, type TurnVoices } from './voices';
 
 const maxHistoryCandidates = 200;
 const characterReminderInterval = 70;
@@ -29,11 +31,14 @@ const characterReminderInterval = 70;
 export function createContext(options: {
     db: Db;
     sessions: AgentSessions;
+    settings: Settings;
+    transcribe?: Transcribe;
     imageModels: ReadonlySet<string>;
     stickers?: Stickers;
     previews: ReturnType<typeof createTelegramPreviews>;
 }) {
     const { db, sessions, previews } = options;
+    const voicesForTurn = createVoices(options);
     async function ensureCursor(key: AgentKey) {
         await db.insert(conversations).values(key).onConflictDoNothing();
         const rows = await db
@@ -90,32 +95,42 @@ export function createContext(options: {
             );
     }
 
-    function eventPreviews(
-        event: Event,
+    type Media = { sources: PreviewSource[] } & Awaited<ReturnType<TurnVoices['load']>>;
+    type Message = ReturnType<typeof storedMessage.parse>;
+
+    async function eventMedia(
+        message: Message | undefined,
+        reply: Message | undefined,
         model: string,
-        replies: Awaited<ReturnType<typeof visibleReplySources>>,
-    ) {
-        if (event.kind !== 'message' || !options.imageModels.has(model)) return [];
-        const own = previewSources(storedMessage.parse(event.payload));
-        const target = replies.get(event)?.source;
-        if (!target) return own;
+        voices: TurnVoices,
+        slots: number,
+    ): Promise<Media> {
+        if (!message) return { sources: [], text: '', audio: [] };
+        const voice = await voices.load(message, reply, slots);
+        const remaining = slots - voice.audio.length;
+        if (remaining <= 0 || !options.imageModels.has(model)) return { ...voice, sources: [] };
         // Keep the new message's attachments last so they win when slots are limited.
-        const quoted = previewSources(target).map((source) => ({
-            ...source,
-            replyTo: target.message_id,
-        }));
-        return [...quoted, ...own];
+        const quoted = reply
+            ? previewSources(reply).map((source) => ({
+                  ...source,
+                  replyTo: reply.message_id,
+              }))
+            : [];
+        const sources = [...quoted, ...previewSources(message)].slice(-remaining);
+        return { ...voice, sources };
     }
 
-    async function contextMedia(text: string, sources: PreviewSource[]) {
-        if (!sources.length) return { text };
+    async function contextMedia(text: string, media: Media) {
+        const { sources, audio } = media;
+        text += media.text;
+        if (!sources.length) return audio.length ? { text, images: audio } : { text };
         const loaded = await previews.load(sources);
-        if (!loaded.length) return { images: [], text: `${text}\n[Image preview unavailable.]` };
+        if (!loaded.length) return { images: audio, text: `${text}\n[Image preview unavailable.]` };
         const kinds = loaded
             .map(({ kind, replyTo }) => (replyTo ? `${kind} (${messageRef(replyTo)})` : kind))
             .join(', ');
         return {
-            images: loaded.map(({ image }) => image),
+            images: [...loaded.map(({ image }) => image), ...audio],
             text: `${text}\n[Telegram previews (still images, in order): ${kinds}]`,
         };
     }
@@ -123,7 +138,7 @@ export function createContext(options: {
     type HistoryEntry = {
         row: Event;
         text: string;
-        sources: PreviewSource[];
+        media: Media;
         sourceEventIds?: number[];
     };
 
@@ -136,7 +151,7 @@ export function createContext(options: {
         async function prepare({
             row,
             text,
-            sources,
+            media,
             sourceEventIds,
         }: HistoryEntry): Promise<AgentEvent> {
             const entry = { id: row.id, generation, namespace, text };
@@ -144,7 +159,7 @@ export function createContext(options: {
             if (row.kind === 'bot_message')
                 return { ...entry, role: 'assistant', timestamp: row.occurredAt.getTime() };
             if (row.kind === 'message' || row.kind === 'chat_event' || row.kind === 'edit')
-                return { ...entry, ...(await contextMedia(text, sources)) };
+                return { ...entry, ...(await contextMedia(text, media)) };
             return { ...entry, role: 'system' };
         }
 
@@ -161,6 +176,7 @@ export function createContext(options: {
         newestFirst: Awaited<ReturnType<typeof contextCandidates>>,
         model: string,
         imageSlots: number,
+        voices: TurnVoices,
         limit = maxHistoryCandidates,
     ) {
         const history: HistoryEntry[] = [];
@@ -182,15 +198,21 @@ export function createContext(options: {
                 (row.kind === 'bot_message'
                     ? formatEvent(row, stickerLabels)
                     : await formatEventWithReply(db, row, stickerLabels, replySources));
-            const candidateSources = imageSlots > 0 ? eventPreviews(row, model, replySources) : [];
-            const sources = candidateSources.slice(
-                Math.max(0, candidateSources.length - imageSlots),
+            const bytes = Buffer.byteLength(text, 'utf8');
+            if (bytes > remaining) continue;
+            const media = await eventMedia(
+                message,
+                replySources.get(row)?.source,
+                model,
+                voices,
+                imageSlots,
             );
-            const cost = Buffer.byteLength(text, 'utf8') + 16_384 * sources.length;
+            const attachments = media.sources.length + media.audio.length;
+            const cost = bytes + Buffer.byteLength(media.text, 'utf8') + 16_384 * attachments;
             if (cost > remaining) continue;
             remaining -= cost;
-            imageSlots -= sources.length;
-            history.push({ row, text, sources, sourceEventIds: summary?.sourceEventIds });
+            imageSlots -= attachments;
+            history.push({ row, text, media, sourceEventIds: summary?.sourceEventIds });
             if (history.length === limit || remaining === 0) break;
         }
         return history.reverse();
@@ -209,6 +231,7 @@ export function createContext(options: {
         contextRotationPercent: number,
         historyRebuildEvents: number,
         imageSlots: number,
+        voices: TurnVoices,
     ) {
         const checkpoint = await sessions.checkpoint(key);
         const missingSession =
@@ -217,7 +240,12 @@ export function createContext(options: {
             current.pendingRotation ||
             missingSession ||
             (checkpoint !== undefined && checkpoint.generation !== current.generation) ||
-            (await sessions.shouldRotate(key, model, contextRotationPercent));
+            (await sessions.shouldRotate(
+                key,
+                model,
+                contextRotationPercent,
+                historyRebuildEvents > 0,
+            ));
         if (!needsRotation) return { current, checkpoint };
 
         const candidates =
@@ -235,7 +263,7 @@ export function createContext(options: {
                   );
 
         const seed = candidates.length
-            ? await fitHistory(candidates, model, imageSlots, historyRebuildEvents)
+            ? await fitHistory(candidates, model, imageSlots, voices, historyRebuildEvents)
             : [];
         await db
             .update(conversations)
@@ -286,6 +314,7 @@ export function createContext(options: {
         event: Event,
         model: string,
         imageSlots: number,
+        voices: TurnVoices,
     ) {
         const replayFrom = reconciled?.generation === current.generation ? reconciled.eventId : 0;
         if (replayFrom >= event.id - 1) return;
@@ -302,7 +331,7 @@ export function createContext(options: {
             maxHistoryCandidates,
         );
 
-        const history = await fitHistory(prior, model, imageSlots);
+        const history = await fitHistory(prior, model, imageSlots, voices);
         await appendHistory(key, history, current.generation, `generation:${current.generation}`);
     }
 
@@ -334,12 +363,21 @@ export function createContext(options: {
         effective: Awaited<ReturnType<Settings['resolve']>>,
         isPrivate: boolean,
         trigger: Event,
+        userId: number,
     ) {
         const { model } = effective;
         const imageLimit = isPrivate ? Number.POSITIVE_INFINITY : maxGroupAttachments;
         const replySources = await visibleReplySources(db, [event]);
-        const currentSources = eventPreviews(event, model, replySources).slice(-imageLimit);
-        const historyImageSlots = imageLimit - currentSources.length;
+        const voices = voicesForTurn(key.chatId, userId, effective);
+        const currentMedia = await eventMedia(
+            event.kind === 'message' ? storedMessage.parse(event.payload) : undefined,
+            replySources.get(event)?.source,
+            model,
+            voices,
+            imageLimit,
+        );
+        const historyImageSlots =
+            imageLimit - currentMedia.sources.length - currentMedia.audio.length;
         const cursor = await completePendingReset(key, await ensureCursor(key));
         await redactHidden(key, `reconcile:${eventRequestId(event)}`);
         const { current, checkpoint } = await rotateSessionIfNeeded(
@@ -351,9 +389,15 @@ export function createContext(options: {
             effective['ai.contextRotationPercent'],
             effective['ai.historyRebuildEvents'],
             historyImageSlots,
+            voices,
         );
-        await syncPriorEvents(key, current, checkpoint, event, model, historyImageSlots);
-        return { generation: current.generation, currentSources, replySources };
+        await syncPriorEvents(key, current, checkpoint, event, model, historyImageSlots, voices);
+        return {
+            generation: current.generation,
+            currentMedia,
+            replySources,
+            transcriptionAttempted: voices.transcriptionAttempted,
+        };
     }
 
     return { ensureCursor, resetConversation, prepare, contextMedia, characterReminderDue };

@@ -4,6 +4,7 @@ import type {
     ModelThinkingLevel,
     MutableModels,
     Provider,
+    StreamOptions,
 } from '@earendil-works/pi-ai';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai/models';
 import { opencodeGoProvider } from '@earendil-works/pi-ai/providers/opencode-go';
@@ -18,6 +19,7 @@ export type ModelCapabilities = {
     name: string;
     images: boolean;
     videos: boolean;
+    audio: boolean;
     trainsOnRequests?: boolean;
     priceDescription?: string;
 };
@@ -92,6 +94,31 @@ const remoteModelSchema = z.object({
 });
 
 type RemoteModel = z.infer<typeof remoteModelSchema>;
+
+// Pi only has one binary block type. Gemini already uses its inline MIME type;
+// Go's chat-completions endpoint needs raw base64 and an explicit audio format.
+function encodeVoiceParts(payload: Parameters<NonNullable<StreamOptions['onPayload']>>[0]) {
+    if (
+        !payload ||
+        typeof payload !== 'object' ||
+        !('messages' in payload) ||
+        !Array.isArray(payload.messages)
+    )
+        return;
+    const prefix = 'data:audio/ogg;base64,';
+    for (const message of payload.messages) {
+        if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+        for (const [index, part] of message.content.entries()) {
+            if (part.type !== 'image_url') continue;
+            const url: string = part.image_url.url;
+            if (!url.startsWith(prefix)) continue;
+            message.content[index] = {
+                type: 'input_audio',
+                input_audio: { data: url.slice(prefix.length), format: 'ogg' },
+            };
+        }
+    }
+}
 
 const liveReasoningLevels = new WeakMap<Model<Api>, ModelThinkingLevel[]>();
 
@@ -208,6 +235,7 @@ function formatModelLabel(entry: ModelCapabilities): string {
     const label = [entry.id];
     if (entry.images) label.push('🖼');
     if (entry.videos) label.push('🎬');
+    if (entry.audio) label.push('🎤');
     if (entry.trainsOnRequests) label.push('— Trains on request data');
     return label.join(' ');
 }
@@ -227,7 +255,7 @@ export function createOpenCodeCatalog({
     timeoutMs = defaultTimeoutMs,
     fetch: fetchFn = globalThis.fetch,
 }: OpenCodeCatalogOptions) {
-    const baseProvider = opencodeGoProvider();
+    const baseProvider: Provider = opencodeGoProvider();
     const staticModels = [...baseProvider.getModels()];
     const staticById = new Map<string, Model<Api>>(staticModels.map((model) => [model.id, model]));
 
@@ -235,6 +263,7 @@ export function createOpenCodeCatalog({
     const imageModels = new Set<string>(
         staticModels.filter((model) => model.input.includes('image')).map((model) => model.id),
     );
+    const audioModels = new Set<string>();
     let capabilities = new Map<string, ModelCapabilities>(
         staticModels.map((model) => [
             model.id,
@@ -243,6 +272,7 @@ export function createOpenCodeCatalog({
                 name: model.name,
                 images: model.input.includes('image'),
                 videos: false,
+                audio: false,
             },
         ]),
     );
@@ -250,6 +280,23 @@ export function createOpenCodeCatalog({
     const dynamicProvider: Provider = {
         ...baseProvider,
         getModels: () => currentModels,
+        streamSimple(model, context, options) {
+            if (!audioModels.has(model.id))
+                return baseProvider.streamSimple(model, context, options);
+            // Enable Pi's binary transport only here; the catalog still gates actual photos.
+            const transport: Model<Api> = model.input.includes('image')
+                ? model
+                : { ...model, input: ['text', 'image'] };
+            if (model.api !== 'openai-completions')
+                return baseProvider.streamSimple(transport, context, options);
+            return baseProvider.streamSimple(transport, context, {
+                ...options,
+                onPayload(payload, target) {
+                    encodeVoiceParts(payload);
+                    return options?.onPayload?.(payload, target);
+                },
+            });
+        },
     };
     models.setProvider(dynamicProvider);
 
@@ -271,12 +318,16 @@ export function createOpenCodeCatalog({
             const model = catalogModel(entry, images, staticById.get(entry.id));
             if (!model) continue;
 
+            const audio =
+                (model.api === 'openai-completions' || model.api === 'google-generative-ai') &&
+                !!entry.modalities?.input?.some((type) => type === 'audio' || type === 'audio/ogg');
             nextModels.push(model);
             nextCapabilities.set(entry.id, {
                 id: entry.id,
                 name: model.name,
                 images,
                 videos: hasModality(entry.modalities?.input, 'video'),
+                audio,
                 trainsOnRequests: entry.go?.training,
                 priceDescription: describeBaseTextPrices(entry.cost),
             });
@@ -286,8 +337,10 @@ export function createOpenCodeCatalog({
 
         currentModels = nextModels;
         imageModels.clear();
+        audioModels.clear();
         capabilities = nextCapabilities;
         for (const info of capabilities.values()) {
+            if (info.audio) audioModels.add(info.id);
             if (info.images) imageModels.add(info.id);
         }
     }
@@ -349,6 +402,7 @@ export function createOpenCodeCatalog({
         };
     }
 
+    const readonlyAudioModels: ReadonlySet<string> = audioModels;
     const readonlyImageModels: ReadonlySet<string> = imageModels;
     return {
         refresh,
@@ -359,5 +413,6 @@ export function createOpenCodeCatalog({
         },
         optionDisplay,
         imageModels: readonlyImageModels,
+        audioModels: readonlyAudioModels,
     };
 }

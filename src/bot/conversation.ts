@@ -3,6 +3,7 @@ import type { Api } from 'grammy';
 import type { BusinessConnection, BusinessMessagesDeleted, Message, Update } from 'grammy/types';
 import type { AgentSessions } from '../agent';
 import type { Reminder } from '../agent/reminders';
+import type { Transcribe } from '../agent/transcribe';
 import type { Characters } from '../characters';
 import type { Db } from '../db/client';
 import { chats, events } from '../db/schema';
@@ -52,6 +53,7 @@ type Options = {
     telegramApiRoot?: string;
     settings: Settings;
     sessions: AgentSessions;
+    transcribe?: Transcribe;
     budgets: Budgets;
     characters?: Characters;
     stickers?: Stickers;

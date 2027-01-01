@@ -143,6 +143,7 @@ export type AgentSessionsOptions = {
     readAgentFile?: (key: AgentKey) => Promise<string | undefined>;
     availableStickers?: (key: AgentKey) => Promise<readonly StickerPromptOption[]>;
     models?: Models;
+    supportsAudio?: (modelId: string) => boolean;
     telemetry?: TelemetryContext;
     readGroupTitle?: (chatId: number) => Promise<string | undefined>;
     recoverOnStartup?: (
@@ -234,8 +235,14 @@ function eventMessage(event: AgentEvent): Message {
     }
 }
 
-function limitAttachments(messages: readonly Message[], limit: number): Message[] {
+function limitAttachments(
+    messages: readonly Message[],
+    limit: number,
+    images: boolean,
+    audio: boolean,
+): Message[] {
     let remaining = limit;
+    let voices = audio ? maxGroupAttachments : 0;
     return messages
         .toReversed()
         .map((message): Message => {
@@ -244,6 +251,10 @@ function limitAttachments(messages: readonly Message[], limit: number): Message[
             const content = message.content.toReversed().filter((block) => {
                 if (block.type !== 'image') return true;
                 if (remaining === 0) return false;
+                if (block.mimeType.startsWith('audio/')) {
+                    if (voices === 0) return false;
+                    voices--;
+                } else if (!images) return false;
                 remaining--;
                 return true;
             });
@@ -251,7 +262,7 @@ function limitAttachments(messages: readonly Message[], limit: number): Message[
             content.reverse().push({
                 type: 'text',
                 text:
-                    limit === 0
+                    !images && !audio
                         ? '[Attachment previews omitted for this model.]'
                         : '[Older attachment previews omitted.]',
             });
@@ -304,6 +315,7 @@ function extension(
     readAgentFile: AgentSessionsOptions['readAgentFile'],
     availableStickers: AgentSessionsOptions['availableStickers'],
     tracing: boolean,
+    supportsAudio: (modelId: string) => boolean,
 ) {
     function output(text: string | void, limit?: number) {
         return {
@@ -639,14 +651,16 @@ function extension(
                         : message,
                 );
             }
-            if (model && !model.input.includes('image')) {
-                return { messages: limitAttachments(requestMessages, 0) };
-            }
             const { chatId } = resolveKey(api.conversationId);
-            if (chatId < 0 && !isBusinessChatId(chatId)) {
-                return { messages: limitAttachments(requestMessages, maxGroupAttachments) };
-            }
-            if (requestMessages !== messages) return { messages: requestMessages };
+            const limit = chatId < 0 && !isBusinessChatId(chatId) ? maxGroupAttachments : Infinity;
+            return {
+                messages: limitAttachments(
+                    requestMessages,
+                    limit,
+                    !!model?.input.includes('image'),
+                    !!model && supportsAudio(model.id),
+                ),
+            };
         },
     });
 
@@ -811,6 +825,7 @@ export async function createAgentSessions({
     readAgentFile,
     availableStickers,
     models: providedModels,
+    supportsAudio = () => false,
     recoverOnStartup,
     telemetry,
     readGroupTitle,
@@ -844,7 +859,14 @@ export async function createAgentSessions({
     }
 
     const registry = createRegistry();
-    const slusha = extension(resolveKey, actions, readAgentFile, availableStickers, !!telemetry);
+    const slusha = extension(
+        resolveKey,
+        actions,
+        readAgentFile,
+        availableStickers,
+        !!telemetry,
+        supportsAudio,
+    );
     registry.install(slusha);
     registry.install(createSkillsExtension(skills ?? { bundled: await loadBundledSkills() }));
     if (reminders)
@@ -1098,12 +1120,18 @@ export async function createAgentSessions({
             if (!model) throw new Error(`Unknown model ${modelId}`);
             return Math.floor(model.contextWindow * 0.4);
         },
-        shouldRotate(key: AgentKey, modelId: string, contextRotationPercent: number) {
+        shouldRotate(
+            key: AgentKey,
+            modelId: string,
+            contextRotationPercent: number,
+            rebuildHistory = true,
+        ) {
             return serialized(key, async () => {
                 const model = models.getModel('opencode-go', modelId);
                 if (!model) return false;
                 const conversation = await existingConversation(key);
                 if (!conversation) return false;
+
                 let cursor: Cursor | undefined;
                 do {
                     const page = await conversation.entries(
@@ -1123,6 +1151,14 @@ export async function createAgentSessions({
                         );
                         if (!latest) continue;
                         if (Date.now() - latest.timestamp >= 30 * 60 * 1000) return true;
+                        // Rebuild recent voices as transcripts when leaving a native audio model.
+                        if (
+                            rebuildHistory &&
+                            latest.model !== modelId &&
+                            supportsAudio(latest.model) &&
+                            !supportsAudio(modelId)
+                        )
+                            return true;
                         const usage = latest.usage;
                         return (
                             usage.input + usage.cacheRead + usage.cacheWrite + usage.output >=

@@ -25,6 +25,8 @@ function chatContent(blocks: string | (TextContent | ImageContent | ThinkingCont
             case 'text':
                 return { type: 'text', text: block.text };
             case 'image':
+                if (block.mimeType.startsWith('audio/'))
+                    return { type: 'text', text: '[Voice note]' };
                 return {
                     type: 'image_url',
                     image_url: { url: `data:${block.mimeType};base64,${block.data}` },

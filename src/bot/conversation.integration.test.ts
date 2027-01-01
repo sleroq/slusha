@@ -20,6 +20,7 @@ import postgres from 'postgres';
 import { z } from 'zod';
 import { fauxCodemodeCall } from '../agent/codemode-fixture';
 import type { AgentSessions } from '../agent';
+import type { Transcribe } from '../agent/transcribe';
 import { loadBundledSkills } from '../agent/skills';
 import { createCharacters } from '../characters';
 import { createDb } from '../db/client';
@@ -103,6 +104,7 @@ async function appFixture(
     tracing?: Pick<ReturnType<typeof startTelemetry>, 'telemetry' | 'lookupTrace'>,
     readPage?: ReturnType<typeof createLinkReader>,
     creatorId?: number,
+    voice?: { telegramApiRoot: string; transcribe: Transcribe; audioModels: string[] },
 ) {
     if (!databaseUrl) throw new Error('TEST_DATABASE_URL is required');
 
@@ -288,7 +290,8 @@ async function appFixture(
         const models = createModels();
         models.setProvider(faux.provider);
         const settings = createSettings(db, {
-            models: ['test'],
+            models: voice ? ['test', 'speech'] : ['test'],
+            audioModels: voice?.audioModels,
             defaultModel: 'test',
             bundledSkills: await loadBundledSkills(),
         });
@@ -332,6 +335,8 @@ async function appFixture(
                 botId: 99,
                 botUsername: 'slusha_bot',
                 botToken: 'test',
+                telegramApiRoot: voice?.telegramApiRoot,
+                transcribe: voice?.transcribe,
                 adminIds: [42],
                 telemetry: tracing?.telemetry,
                 lookupTrace: tracing?.lookupTrace,
@@ -2494,6 +2499,123 @@ test.skipIf(!databaseUrl)(
             await processUpdate(update(1, '/budget'));
             expect(await db.select().from(events).where(eq(events.updateId, 1))).toHaveLength(1);
         });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'Telegram voice notes use visible context and charge the requester only once',
+    async () => {
+        const files = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            fetch(request) {
+                const id = new URL(request.url).pathname.split('/').at(-1);
+                return id === 'missing'
+                    ? new Response(null, { status: 500 })
+                    : new Response(`OggS${id}`);
+            },
+        });
+        const calls: Parameters<Transcribe>[0][] = [];
+        const audioModels = ['speech'];
+        const app = await appFixture({}, undefined, undefined, undefined, undefined, {
+            telegramApiRoot: files.url.origin,
+            audioModels,
+            async transcribe(input) {
+                calls.push(input);
+                return `heard ${Buffer.from(input.audio.data, 'base64').toString()}`;
+            },
+        });
+        function note(id: number, chat: typeof group | typeof privateChat, file = String(id)) {
+            return {
+                ...message(id, '', chat),
+                text: undefined,
+                reply_to_message: undefined,
+                voice: { file_id: file, file_unique_id: file, duration: 1 },
+            };
+        }
+        try {
+            const { db, settings, faux, telegram, processUpdate } = app;
+            await settings.setOption({ scope: 'global' }, 'ai.transcriptionModel', 'speech');
+            app.imageModels.clear();
+            faux.getModel().input = ['text'];
+            telegram.files = [];
+            const contexts: string[] = [];
+            faux.setResponses(
+                Array.from({ length: 6 }, () => (input) => {
+                    contexts.push(JSON.stringify(input.messages));
+                    return fauxAssistantMessage([]);
+                }),
+            );
+            for (let id = 1; id <= 6; id++)
+                await seedMessage(db, { update_id: id, message: note(id, privateChat) });
+            await processUpdate({ update_id: 7, message: note(7, privateChat) });
+            expect(telegram.files).toEqual(['7', '6', '5', '4', '3']);
+            expect(contexts[0]).toContain('heard OggS7');
+            expect(contexts[0]).toContain('heard OggS3');
+            expect(contexts[0]).not.toContain('audio/ogg');
+            await processUpdate({
+                update_id: 8,
+                message: { ...message(8, 'repeat'), reply_to_message: note(7, privateChat) },
+            });
+            expect(calls).toHaveLength(5);
+            expect(contexts[1]?.match(/heard OggS7/g)).toHaveLength(2);
+
+            const author = { ...user, id: 43 };
+            const hidden = { ...note(9, group), from: author };
+            await db.insert(events).values({
+                chatId: group.id,
+                messageId: 9,
+                kind: 'message',
+                payload: hidden,
+                optedOut: true,
+                occurredAt: new Date(),
+            });
+            await seedMessage(db, {
+                update_id: 10,
+                message: { ...note(10, group), from: author, reply_to_message: hidden },
+            });
+            await processUpdate({
+                update_id: 11,
+                message: {
+                    ...message(11, '@slusha_bot summarize', group),
+                    reply_to_message: { ...note(7, group), from: author },
+                },
+            });
+            expect(telegram.files?.slice(5)).toEqual(['7', '10']);
+            expect(calls.slice(5)).toEqual(
+                ['7', '10'].map((id) => ({
+                    model: 'speech',
+                    userId: user.id,
+                    chatId: group.id,
+                    audio: {
+                        mimeType: 'audio/ogg',
+                        data: Buffer.from(`OggS${id}`).toString('base64'),
+                    },
+                })),
+            );
+            expect(contexts[2]).toContain('heard OggS10');
+            expect(contexts[2]).toContain('heard OggS7');
+            await processUpdate({ update_id: 12, message: note(12, privateChat, 'missing') });
+            expect(contexts[3]).toContain('voice m12 unavailable');
+
+            audioModels.push('test');
+            await processUpdate({ update_id: 13, message: note(13, privateChat) });
+            expect(contexts[4]).toContain('audio/ogg');
+            const raw = Buffer.from('OggS13').toString('base64');
+            expect(contexts[4]).toContain(raw);
+
+            audioModels.pop();
+            app.imageModels.add('test');
+            faux.getModel().input = ['text', 'image'];
+            await processUpdate(update(14, 'continue'));
+            expect(contexts[5]).toContain('continue');
+            expect(contexts[5]).not.toContain('audio/ogg');
+            expect(contexts[5]).not.toContain(raw);
+            expect(calls).toHaveLength(7);
+        } finally {
+            await files.stop(true);
+            await app.close();
+        }
     },
 );
 
