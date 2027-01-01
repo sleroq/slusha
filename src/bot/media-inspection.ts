@@ -5,7 +5,7 @@ import type { Db } from '../db/client';
 import { events } from '../db/schema';
 import { lookupStickerLabels } from '../stickers';
 import { anonymousReactionPrefix } from '../telegram/chat-events';
-import { previewFields, previewSources } from '../telegram/messages';
+import { previewFields, previewSources, richMessageText } from '../telegram/messages';
 import type { createTelegramPreviews } from '../telegram/previews';
 import { isBusinessChatId } from './business';
 import { isCommand, messageRef, parseMessageRef, pendingEvent, storedMessage } from './events';
@@ -183,7 +183,7 @@ export function createMessageInspector({
             ref: input.targetRef,
             timestamp: event.occurredAt.toISOString(),
             author,
-            text: message.text ?? null,
+            text: message.text ?? richMessageText(message) ?? null,
             caption: message.caption ?? null,
             ...(replyRef && { replyRef }),
             reactions: {

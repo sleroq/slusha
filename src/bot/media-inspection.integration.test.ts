@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import { createDb } from '../db/client';
 import { chats, conversations, events } from '../db/schema';
 import { createTelegramPreviews } from '../telegram/previews';
+import { formatEvent, rememberMessage } from './events';
 import { createMessageInspector } from './media-inspection';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -192,6 +193,31 @@ test.skipIf(!databaseUrl)(
                     return true;
                 },
             };
+
+            const rich = await rememberMessage(
+                db,
+                6,
+                {
+                    chat: { id: -1, type: 'group', title: 'Test' },
+                    message_id: 6,
+                    date: 1,
+                    rich_message: {
+                        blocks: [
+                            { type: 'paragraph', text: ['Build ', { type: 'bold', text: 'log' }] },
+                            {
+                                type: 'blockquote',
+                                blocks: [{ type: 'pre', text: 'run tests\n  42 passed' }],
+                            },
+                        ],
+                    },
+                },
+                'message',
+            );
+            const body = 'Build log\nrun tests\n  42 passed';
+            expect(formatEvent(rich!.event)).toContain(body);
+            expect(rich!.event.searchText).toContain(body);
+            const inspected = await inspect(key, { targetRef: 'm6' }, context);
+            expect(JSON.parse(inspected.metadata).text).toBe(body);
 
             const plain = await inspect(
                 key,

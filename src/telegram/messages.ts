@@ -31,6 +31,75 @@ const entities = z.array(
     }),
 );
 
+// Only read visible text, not link targets, button actions or embedded media metadata.
+type RichText =
+    | string
+    | RichText[]
+    | {
+          type?: string;
+          text?: RichText;
+          alternative_text?: string;
+          expression?: string;
+          button?: { text: RichText };
+          credit?: RichText;
+      };
+const richText: z.ZodType<RichText> = z.lazy(() =>
+    z.union([z.string(), z.array(richText), richSpan]),
+);
+const richSpan = z.object({
+    type: z.string().optional(),
+    text: richText.optional(),
+    alternative_text: z.string().optional(),
+    expression: z.string().optional(),
+    button: z.object({ text: richText }).optional(),
+    credit: richText.optional(),
+});
+const richBlock = z.object({
+    type: z.string(),
+    text: richText.optional(),
+    expression: z.string().optional(),
+    summary: richText.optional(),
+    credit: richText.optional(),
+    caption: richText.optional(),
+    buttons: z.array(z.object({ text: richText })).optional(),
+    cells: z.array(z.array(z.object({ text: richText.optional() }))).optional(),
+    get blocks() {
+        return z.array(richBlock).optional();
+    },
+    get items() {
+        return z.array(z.object({ blocks: z.array(richBlock) })).optional();
+    },
+});
+
+function inlineText(value: RichText | undefined): string {
+    if (value === undefined) return '';
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(inlineText).join('');
+    const text =
+        value.alternative_text ?? value.expression ?? inlineText(value.button?.text ?? value.text);
+    return value.credit ? [text, inlineText(value.credit)].join('\n') : text;
+}
+
+function blockText(block: z.infer<typeof richBlock>): string {
+    return [
+        inlineText(block.summary),
+        inlineText(block.text),
+        block.expression,
+        block.blocks?.map(blockText).join('\n'),
+        block.items?.map((item) => item.blocks.map(blockText).join('\n')).join('\n'),
+        block.cells?.map((row) => row.map((cell) => inlineText(cell.text)).join('\t')).join('\n'),
+        block.buttons?.map((button) => inlineText(button.text)).join(' '),
+        inlineText(block.caption),
+        inlineText(block.credit),
+    ]
+        .filter(Boolean)
+        .join('\n');
+}
+
+export function richMessageText(message: MediaMessage) {
+    return message.rich_message?.blocks.map(blockText).filter(Boolean).join('\n') || undefined;
+}
+
 export const previewFields = z.object({
     text: z.string().optional(),
     caption: z.string().optional(),
@@ -69,7 +138,7 @@ export const previewFields = z.object({
     invoice: z
         .object({ title: z.string(), currency: z.string(), total_amount: z.number() })
         .optional(),
-    rich_message: z.object({ blocks: z.array(z.object({ type: z.string() })) }).optional(),
+    rich_message: z.object({ blocks: z.array(richBlock) }).optional(),
     checklist: z
         .object({
             title: z.string(),
@@ -250,7 +319,10 @@ export function describeAttachment(message: MediaMessage): string {
     if (message.invoice)
         return describe('invoice', previewFields.shape.invoice.parse(message.invoice));
     if (message.rich_message)
-        return describe('rich message', { blocks: message.rich_message.blocks.length });
+        return (
+            richMessageText(message) ??
+            describe('rich message', { blocks: message.rich_message.blocks.length })
+        );
     if (message.checklist)
         return describe('checklist', previewFields.shape.checklist.parse(message.checklist));
     return '';
