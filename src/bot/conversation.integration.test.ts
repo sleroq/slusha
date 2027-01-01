@@ -57,6 +57,7 @@ type TelegramFailures = {
     files?: string[];
     documents?: FormData[];
     photos?: FormData[];
+    remotePhotos?: unknown[];
     customEmojiRequests?: string[][];
     onChatAction?: (signal: AbortSignal) => Promise<void>;
     onSendMessage?: () => void;
@@ -148,7 +149,9 @@ async function appFixture(
                 const request = new Request(input, init);
 
                 if (request.url.endsWith('/sendPhoto')) {
-                    telegram.photos?.push(await request.formData());
+                    if (request.headers.get('content-type')?.includes('application/json'))
+                        telegram.remotePhotos?.push(await request.json());
+                    else telegram.photos?.push(await request.formData());
                     return Response.json({
                         ok: true,
                         result: {
@@ -527,6 +530,40 @@ test.skipIf(!databaseUrl)(
             await processUpdate(update(72, 'after rotation'));
             expect(reminderIndex(transcript[3]!)).toBe(-1);
             expect(sent.map((item) => item.text)).toEqual(['one bot message']);
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'send_image delegates a direct HTTPS URL to Telegram without shell access',
+    async () => {
+        await withApp(async ({ faux, telegram, settings, processUpdate, db }) => {
+            await settings.setOption({ scope: 'global' }, 'shellEnabled', false);
+            const remotePhotos: unknown[] = [];
+            telegram.remotePhotos = remotePhotos;
+            const url = 'https://example.org/cat.jpg?size=large';
+            const code = `
+            const url = ${JSON.stringify(url)};
+            for(const input of [{},{filename:'cat.jpg',url},{filename:'cat.jpg'}, {url:'http://example.org/cat.jpg'}, {url:'https://localhost/cat.jpg'}, {url:'https://user:pass@example.org/cat.jpg'}]) {
+                try { await tools.send_image(input); } catch { continue; }
+                throw Error('Invalid source accepted');
+            }
+            await tools.send_image({url,caption:'Cat',targetRef:'m1'});
+        `;
+            faux.setResponses([
+                fauxAssistantMessage([fauxToolCall('codemode', { code })], {
+                    stopReason: 'toolUse',
+                }),
+                fauxAssistantMessage([]),
+            ]);
+            await processUpdate(update(1, 'send a photo'));
+            expect(remotePhotos).toEqual([
+                { chat_id: 42, photo: url, caption: 'Cat', reply_parameters: { message_id: 1 } },
+            ]);
+            expect(await db.select().from(workspaces)).toHaveLength(0);
+            expect(
+                await db.select().from(events).where(eq(events.kind, 'bot_message')),
+            ).toHaveLength(1);
         });
     },
 );

@@ -4,6 +4,7 @@ import type { Message, MessageEntity } from 'grammy/types';
 import { renderMarkdown, splitMessage } from 'telegram-md-entities';
 import type { Db } from '../db/client';
 import { chats } from '../db/schema';
+import { normalizeUrl } from '../link-reader/fetch';
 
 export class PermanentTelegramError extends Error {
     constructor(public readonly telegramError: GrammyError) {
@@ -178,14 +179,21 @@ export function createTelegramDelivery(db: Db, api: Api) {
 
     async function sendFile(
         chatId: number,
-        file: { filename: string; content: string | Buffer; photo?: boolean; caption?: string },
+        file:
+            | { filename: string; content: string | Buffer; photo?: boolean; caption?: string }
+            | { url: string; photo: true; caption?: string },
         options: Parameters<Api['sendDocument']>[2],
     ) {
-        const bytes = typeof file.content === 'string' ? Buffer.from(file.content) : file.content;
-        if (bytes.length > (file.photo ? 10 : 20) * 1024 * 1024)
-            throw new Error('File too large for delivery');
-        const document = new InputFile(bytes, file.filename);
         try {
+            if ('url' in file) {
+                const url = normalizeUrl(file.url);
+                return await api.sendPhoto(chatId, url.href, { ...options, caption: file.caption });
+            }
+            const bytes =
+                typeof file.content === 'string' ? Buffer.from(file.content) : file.content;
+            if (bytes.length > (file.photo ? 10 : 20) * 1024 * 1024)
+                throw new Error('File too large for delivery');
+            const document = new InputFile(bytes, file.filename);
             if (file.photo) {
                 const png = bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
                 const jpeg = bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
@@ -197,7 +205,7 @@ export function createTelegramDelivery(db: Db, api: Api) {
             if (!(error instanceof GrammyError)) throw error;
             if (
                 error.error_code === 400 &&
-                /document|photo|image_process_failed|chat_send_docs_forbidden/i.test(
+                /document|photo|image_process_failed|chat_send_docs_forbidden|failed to get http url content|wrong type of the web page content/i.test(
                     error.description,
                 )
             )

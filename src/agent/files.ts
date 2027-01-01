@@ -94,28 +94,36 @@ export function fileTools(actions: AgentActions, resolveKey: (id: ConversationId
         }),
     );
 
-    if (renderSvg)
-        tools.push(
-            defineTool({
-                name: 'send_image',
-                description:
-                    'Send a PNG or JPEG from /files as a Telegram photo (up to 10 MiB). Optional plain text caption. Same targetRef and dm as send_file.',
-                parameters: obj({
-                    filename,
-                    caption: opt(str({ maxLength: 1024 })),
-                    ...destination,
-                }),
-                replay: 'unsafe',
-                async execute(args, api, context) {
-                    const result = await sendFile(
-                        resolveKey(api.conversationId),
-                        { ...args, photo: true },
-                        context.telemetry,
-                        context.abortSignal,
-                    );
-                    return { output: [{ type: 'text', text: result ?? 'Sent photo' }] };
-                },
+    tools.push(
+        defineTool({
+            name: 'send_image',
+            description:
+                'Send a Telegram photo. Supply exactly one: url (a public HTTPS link directly to an image, fetched by Telegram, not a webpage) or filename (PNG or JPEG in /files, up to 10 MiB, requires shell). Optional plain text caption. Same targetRef and dm as send_file.',
+            parameters: obj({
+                filename: opt(filename),
+                url: opt(str({ minLength: 1 })),
+                caption: opt(str({ maxLength: 1024 })),
+                ...destination,
             }),
-        );
+            replay: 'unsafe',
+            async execute({ filename, url, ...args }, api, context) {
+                if ((filename === undefined) === (url === undefined))
+                    throw new Error('Provide exactly one of filename or url');
+                if (
+                    filename !== undefined &&
+                    !(await api.agent(context)).callable.some((tool) => tool.name === 'shell')
+                )
+                    throw new Error('Shell is disabled; supply an image URL');
+                const source = url === undefined ? { filename: filename! } : { url };
+                const result = await sendFile(
+                    resolveKey(api.conversationId),
+                    { ...args, ...source, photo: true },
+                    context.telemetry,
+                    context.abortSignal,
+                );
+                return { output: [{ type: 'text', text: result ?? 'Sent photo' }] };
+            },
+        }),
+    );
     return tools;
 }

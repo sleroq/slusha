@@ -328,17 +328,20 @@ export function createAgentActions(options: {
         async sendFile(key, input, telemetry, signal) {
             const { destination, telegramChatId, directMessage, sendOptions } =
                 await resolveDeliveryTarget(db, settings, key, input);
-            const content = input.content ?? (await options.files?.read(key, input.filename));
-            if (!content) throw new Error('File not available');
+            let file: Parameters<typeof delivery.sendFile>[1];
+            if ('url' in input) file = input;
+            else {
+                const content = input.content ?? (await options.files?.read(key, input.filename));
+                if (!content) throw new Error('File not available');
+                file = { ...input, content };
+            }
             signal?.throwIfAborted();
-            const sent = await delivery.sendFile(
-                telegramChatId,
-                { ...input, content },
-                sendOptions,
-            );
+            const sent = await delivery.sendFile(telegramChatId, file, sendOptions);
             options.typing.stop(key);
             traceDeliveredReplies(telemetry, [
-                `[${input.photo ? 'image' : 'file'}: ${input.filename}]`,
+                'url' in input
+                    ? '[image: URL]'
+                    : `[${input.photo ? 'image' : 'file'}: ${input.filename}]`,
             ]);
             await rememberDelivery(
                 db,
