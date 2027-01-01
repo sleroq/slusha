@@ -268,6 +268,22 @@ export function createAgentActions(options: {
                       return 'Sent to the creator in a private chat';
                   }
                 : undefined,
+        async sendFile(key, input, telemetry, signal) {
+            const { destination, telegramChatId, directMessage, sendOptions } =
+                await resolveDeliveryTarget(db, settings, key, input);
+            signal?.throwIfAborted();
+            const sent = await delivery.sendFile(telegramChatId, input, sendOptions);
+            options.typing.stop(key);
+            traceDeliveredReplies(telemetry, [`[file: ${input.filename}]`]);
+            await rememberDelivery(
+                db,
+                destination,
+                sent,
+                telemetry?.propagation?.inject(telemetry)?.traceId,
+            );
+            if (directMessage) return 'Sent file to the requester in a private chat';
+            return `Sent file as ${messageRef(sent.message_id)}`;
+        },
         sendSticker:
             stickers &&
             (async (key, input, telemetry, signal) => {

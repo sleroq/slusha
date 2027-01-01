@@ -90,7 +90,7 @@ test('Codemode is the only model-facing tool and chains scoped actions', async (
                   typeof WebAssembly, typeof setTimeout].some(type => type !== 'undefined')) {
                  throw new Error('Unexpected host capability');
              }
-             const expectedTools = 'history,load_skill,react,send_dm,send_reply,shell,skip,web_search';
+             const expectedTools = 'digest,history,load_skill,random,react,send_dm,send_reply,shell,skip,timezone,url,web_search';
              if (Object.keys(tools).sort().join(',') !== expectedTools
                  || ALL_TOOLS.map(tool => tool.name).sort().join(',') !== expectedTools) {
                  throw new Error('Unexpected tool capability');
@@ -130,7 +130,35 @@ test('Codemode is the only model-facing tool and chains scoped actions', async (
         await runScript(`// @options: {"timeout_ms": 200}\nwhile (true) {}`, 'Script timed out', {
             isError: true,
         });
-        await runScript(`return 'still responsive';`, 'still responsive');
+        await runScript(
+            `
+            const bytes = new TextEncoder().encode('Привет 👋');
+            const decoded = new TextDecoder().decode(Uint8Array.fromBase64(bytes.toBase64()));
+            if (decoded !== 'Привет 👋') throw Error('UTF-8');
+            const hash = await tools.digest({ algorithm: 'sha256', data: '616263', encoding: 'hex' });
+            if (hash !== 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') throw Error(hash);
+            const random = await tools.random({ bytes: 16 });
+            if (!/^[0-9a-f]{32}$/.test(random) || (await tools.random({})).length !== 36) throw Error(random);
+            const link = await tools.url({
+                url: '/a?x=1&ad=spam', base: 'https://example.org', remove: ['ad'], append: [['x', 'a b']]
+            });
+            if (link.href !== 'https://example.org/a?x=1&x=a+b' || link.params[1][1] !== 'a b') throw Error(link.href);
+            return await tools.timezone({ at: '2027-07-01T10:00', from: 'Europe/Paris', to: 'Asia/Tokyo' });
+        `,
+            '2027-07-01T17:00:00+09:00',
+            { shellEnabled: false },
+        );
+        await runScript(
+            `return await tools.digest({algorithm:'sha512', data:'01g0', encoding:'hex'});`,
+            'Invalid hex',
+            { isError: true },
+        );
+        await runScript(
+            `try {
+                await tools.timezone({ at: '2027-03-28T02:30', from: 'Europe/Paris' });
+            } catch { return 'DST gap rejected'; }`,
+            'DST gap rejected',
+        );
     } finally {
         await sessions.close();
     }

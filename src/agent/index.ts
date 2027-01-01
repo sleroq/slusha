@@ -41,6 +41,7 @@ import { agentFilePath } from '../sandbox';
 import { conversationTelemetry } from '../telemetry';
 import { chatTraceHook, codemodeTraceHook } from '../telemetry/chat';
 import { createSlushaCodemode } from './codemode';
+import { utilityTools } from './utilities';
 import { modelReasoningLevels } from './models';
 import { createReminderExtension, type ReminderActions } from './reminders';
 import { createSkillsExtension, loadBundledSkills, type SkillSource } from './skills';
@@ -103,6 +104,13 @@ export type AgentActions = {
         this: void,
         key: AgentKey,
         input: { text: string },
+        telemetry?: TelemetrySpan,
+        signal?: AbortSignal,
+    ): Promise<string | void>;
+    sendFile?(
+        this: void,
+        key: AgentKey,
+        input: { filename: string; content: string; targetRef?: string; dm?: boolean },
         telemetry?: TelemetrySpan,
         signal?: AbortSignal,
     ): Promise<string | void>;
@@ -274,6 +282,7 @@ function limitAttachments(
 const terminalActions = new Set([
     'send_reply',
     'send_dm',
+    'send_file',
     'send_sticker',
     'react',
     'leave_chat',
@@ -324,6 +333,7 @@ function extension(
     }
 
     const tools: ToolRegistration[] = [
+        ...utilityTools,
         defineTool({
             name: 'skip',
             description:
@@ -395,6 +405,44 @@ function extension(
                 output(await actions.shell(resolveKey(api.conversationId), args)),
         }),
     ];
+
+    if (actions.sendFile) {
+        const sendFile = actions.sendFile;
+        tools.push(
+            defineTool({
+                name: 'send_file',
+                description:
+                    'Deliver a generated UTF-8 text file as a Telegram document. Supply contents, not a path or URL. Same destination and targetRef as send_reply; set dm for an explicitly requested private answer in a group. Never send secrets.',
+                parameters: obj({
+                    filename: str({
+                        maxLength: 100,
+                        description:
+                            'Simple filename ending in .txt, .md, .csv, .json, .html, .ics or .xml. For source code append .txt.',
+                    }),
+                    content: str({ minLength: 1 }),
+                    targetRef: opt(str()),
+                    dm: opt(bool()),
+                }),
+                replay: 'unsafe',
+                async execute(args, api, context) {
+                    if (
+                        !/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*\.(txt|md|csv|json|html|ics|xml)$/iu.test(
+                            args.filename,
+                        )
+                    )
+                        throw new Error('Invalid text filename or extension');
+                    return output(
+                        await sendFile(
+                            resolveKey(api.conversationId),
+                            args,
+                            context.telemetry,
+                            context.abortSignal,
+                        ),
+                    );
+                },
+            }),
+        );
+    }
 
     if (actions.sendSticker) {
         const sendSticker = actions.sendSticker;
@@ -689,6 +737,11 @@ function extension(
         ],
         sections: [
             section(
+                'javascript',
+                () =>
+                    'Codemode runs QuickJS, not Node or a browser. No imports, fetch or host files. Synchronous helpers: TextEncoder.encode and TextDecoder.decode (strict UTF-8 only; use new), Uint8Array.fromHex/fromBase64, bytes.toHex()/toBase64(), csv.parse(text) → string[][], csv.stringify(rows). Use tools.url, tools.digest, tools.random and tools.timezone via await. Scripts and results can be logged; never generate or handle private keys or secrets. Limit: 8 calls per script, 8192 characters each for source and per-call JSON.',
+            ),
+            section(
                 'slusha',
                 ({ agent, conversationId }) => {
                     const { chatId } = resolveKey(conversationId);
@@ -701,6 +754,9 @@ function extension(
                         canSendDm && actions.sendCreatorDm
                             ? ' When someone explicitly asks you to tell your creator something, including a bug report, relay it with tools.send_dm({ to: "creator", text }). This goes to the bot creator, not the current requester, group admin, or Telegram Business account owner. Send one concise, self-contained message that attributes the report and includes enough context to act on it. Do not send unsolicited reports, duplicates, unrelated messages, or secrets. Do not post the report in the source chat as a fallback. Only confirm delivery after the call succeeds.'
                             : '';
+                    const fileAction = agent.callable.some((tool) => tool.name === 'send_file')
+                        ? ', tools.send_file for requested text files'
+                        : '';
                     const stickerAction = agent.callable.some(
                         (tool) => tool.name === 'send_sticker',
                     )
@@ -709,7 +765,7 @@ function extension(
                     const reactAction = agent.callable.some((tool) => tool.name === 'react')
                         ? ' and tools.react for reactions'
                         : '';
-                    return `Use codemode for all tool actions. Await tool calls and chain related actions in one script. Use tools.send_reply to post to the chat${stickerAction}${reactAction}.${privateGroupReply}${creatorDm} Omit targetRef for standalone chat messages and follow-ups. Set it when a Telegram reply is requested or needed to make clear which message you are answering. When sending several messages in response to one request, usually only the first needs a targetRef, if any. For silence, run await tools.skip({}) alone instead of returning text or an empty script. Final text is not delivered to Telegram.`;
+                    return `Use codemode for all tool actions. Await tool calls and chain related actions in one script. Use tools.send_reply to post to the chat${fileAction}${stickerAction}${reactAction}.${privateGroupReply}${creatorDm} Omit targetRef for standalone chat messages and follow-ups. Set it when a Telegram reply is requested or needed to make clear which message you are answering. When sending several messages in response to one request, usually only the first needs a targetRef, if any. For silence, run await tools.skip({}) alone instead of returning text or an empty script. Final text is not delivered to Telegram.`;
                 },
                 { tag: false },
             ),

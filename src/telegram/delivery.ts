@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { GrammyError, type Api } from 'grammy';
+import { GrammyError, InputFile, type Api } from 'grammy';
 import type { Message, MessageEntity } from 'grammy/types';
 import { renderMarkdown, splitMessage } from 'telegram-md-entities';
 import type { Db } from '../db/client';
@@ -176,6 +176,25 @@ export function createTelegramDelivery(db: Db, api: Api) {
         return sendChunks(chatId, chunks, options, onSent);
     }
 
+    async function sendFile(
+        chatId: number,
+        file: { filename: string; content: string },
+        options: Parameters<Api['sendDocument']>[2],
+    ) {
+        const document = new InputFile(Buffer.from(file.content), file.filename);
+        try {
+            return await api.sendDocument(chatId, document, options);
+        } catch (error) {
+            if (!(error instanceof GrammyError)) throw error;
+            if (
+                error.error_code === 400 &&
+                /document|chat_send_docs_forbidden/i.test(error.description)
+            )
+                throw new Error('Telegram rejected this document');
+            return failDelivery(chatId, options?.business_connection_id, error);
+        }
+    }
+
     async function sendSticker(
         chatId: number,
         fileId: string,
@@ -284,6 +303,7 @@ export function createTelegramDelivery(db: Db, api: Api) {
     return {
         send,
         sendMarkdown,
+        sendFile,
         sendSticker,
         canSend,
         getChatMember,

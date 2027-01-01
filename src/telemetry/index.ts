@@ -61,7 +61,10 @@ function langfusePreview(name: string, attributes: Attributes, status: 'ok' | 'e
         const delivered = attributes['slusha.telegram.delivered'];
         const toolName = attributes['tool.name'];
         if (
-            (toolName === 'send_reply' || toolName === 'send_dm' || toolName === 'send_sticker') &&
+            (toolName === 'send_reply' ||
+                toolName === 'send_dm' ||
+                toolName === 'send_file' ||
+                toolName === 'send_sticker') &&
             toolCallId &&
             delivered
         ) {

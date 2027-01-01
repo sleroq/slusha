@@ -55,6 +55,7 @@ type TelegramFailures = {
     memberError?: { code: number; description: string };
     chatInfo?: (chatId: number) => ChatFullInfo | undefined;
     files?: string[];
+    documents?: FormData[];
     customEmojiRequests?: string[][];
     onChatAction?: (signal: AbortSignal) => Promise<void>;
     onSendMessage?: () => void;
@@ -144,6 +145,24 @@ async function appFixture(
         const api = new Api('123:test', {
             fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
                 const request = new Request(input, init);
+
+                if (request.url.endsWith('/sendDocument')) {
+                    const body = await request.formData();
+                    telegram.documents?.push(body);
+                    return Response.json({
+                        ok: true,
+                        result: {
+                            message_id: 1001,
+                            date: Math.floor(Date.now() / 1000),
+                            chat: privateChat,
+                            document: {
+                                file_id: 'file',
+                                file_unique_id: 'unique',
+                                file_name: 'report.csv',
+                            },
+                        },
+                    });
+                }
 
                 if (request.url.endsWith('/getFile')) {
                     const { file_id: fileId } = await request.json();
@@ -487,6 +506,79 @@ test.skipIf(!databaseUrl)(
             await processUpdate(update(72, 'after rotation'));
             expect(reminderIndex(transcript[3]!)).toBe(-1);
             expect(sent.map((item) => item.text)).toEqual(['one bot message']);
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'send_file delivers generated CSV once and records the document',
+    async () => {
+        await withApp(async ({ db, faux, telegram, processUpdate }) => {
+            const documents: FormData[] = [];
+            telegram.documents = documents;
+            const code = String.raw`
+                const rows = [['Алиса', 'a,b'], ['line\nbreak', 'a"b'], ['last', '']];
+                const content = csv.stringify(rows);
+                if (JSON.stringify(csv.parse(content)) !== JSON.stringify(rows)) throw Error('CSV');
+                await tools.send_file({ filename: 'report.csv', content, targetRef: 'm1' });
+            `;
+            faux.setResponses([
+                fauxAssistantMessage([fauxToolCall('codemode', { code })], {
+                    stopReason: 'toolUse',
+                }),
+            ]);
+            await processUpdate(update(1, 'send a csv'));
+            expect(faux.state.callCount).toBe(1);
+            expect(documents).toHaveLength(1);
+            const body = documents[0]!;
+            expect(body.get('chat_id')).toBe('42');
+            expect(body.get('reply_parameters')).toBe('{"message_id":1}');
+            const ref = z.string().parse(body.get('document'));
+            expect(ref).toStartWith('attach://');
+            const file = body.get(ref.slice('attach://'.length));
+            if (!(file instanceof File)) throw new Error('Missing document');
+            expect(file.name).toBe('report.csv');
+            expect(await file.text()).toBe('Алиса,"a,b"\r\n"line\nbreak","a""b"\r\nlast,""');
+            const [event] = await db.select().from(events).where(eq(events.kind, 'bot_message'));
+            expect(event).toMatchObject({
+                chatId: 42,
+                messageId: 1001,
+                payload: { document: { file_id: 'file' } },
+            });
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'send_file rejects paths and keeps DM-only requests private',
+    async () => {
+        await withApp(async ({ db, faux, telegram, processUpdate }) => {
+            await db.insert(chats).values({ id: user.id, type: 'private', info: {} });
+            const documents: FormData[] = [];
+            telegram.documents = documents;
+            faux.setResponses([
+                fauxAssistantMessage(
+                    [fauxCodemodeCall('send_file', { filename: '../test.txt', content: 'bad' })],
+                    { stopReason: 'toolUse' },
+                ),
+                ({ messages }) => {
+                    expect(JSON.stringify(messages.at(-1))).toContain('Invalid text filename');
+                    return fauxAssistantMessage(
+                        [
+                            fauxCodemodeCall('send_file', {
+                                filename: 'test.txt',
+                                content: 'ok',
+                                targetRef: 'm1',
+                            }),
+                        ],
+                        { stopReason: 'toolUse' },
+                    );
+                },
+            ]);
+            await processUpdate(update(1, '@slusha_bot reply to me privately', group));
+            expect(documents).toHaveLength(1);
+            expect(documents[0]!.get('chat_id')).toBe('42');
+            expect(documents[0]!.has('reply_parameters')).toBe(false);
         });
     },
 );

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
     CodemodeSandbox,
     type CodemodeOutcome,
@@ -7,6 +8,8 @@ import {
 } from '@earendil-works/pi-codemode';
 import { createCodemodeExtension } from '@earendil-works/pi-durable/codemode';
 
+const prelude = readFileSync(new URL('./quickjs.js', import.meta.url), 'utf8');
+const preludeVersion = Bun.hash(prelude).toString(16);
 const maxWorkers = 8;
 const maxRuntimeMs = 30_000;
 const maxCalls = 8;
@@ -37,12 +40,16 @@ class SlushaCodemodeSandbox extends CodemodeSandbox {
     override start(code: string, options: CodemodeRunOptions): CodemodeRun {
         if (code.length > maxInputChars) throw new Error('Codemode script is too large');
 
+        code = prelude + code;
+
         // Bound each execution attempt independently so crash replays >30s after startedAt
         // still have time to replay their recorded journal.
         const timeoutMs = Math.max(0, Math.min(maxRuntimeMs, options.timeoutMs ?? maxRuntimeMs));
         const runOptions: CodemodeRunOptions = {
             ...options,
             timeoutMs,
+            // Replay only with the same guest helpers as the original run.
+            onStarted: (fingerprint) => options.onStarted?.(fingerprint + ':' + preludeVersion),
             onCall(call) {
                 if (call.id > maxCalls)
                     throw new Error(`Codemode allows at most ${maxCalls} calls`);
