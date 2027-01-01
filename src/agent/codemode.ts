@@ -13,7 +13,9 @@ const preludeVersion = Bun.hash(prelude).toString(16);
 const maxWorkers = 8;
 const maxRuntimeMs = 30_000;
 const maxCalls = 8;
-const maxInputChars = 8_192;
+const maxScriptChars = 16_384;
+const maxCallArgsChars = 8_192;
+export const codemodeLimits = `Limits: ${maxScriptChars} characters of source, ${maxCalls} calls per script, ${maxCallArgsChars} characters per call for JSON arguments.`;
 let activeWorkers = 0;
 const workerWaiters: (() => void)[] = [];
 
@@ -38,7 +40,11 @@ function waitForWorkerSlot(signal?: AbortSignal): Promise<void> {
 
 class SlushaCodemodeSandbox extends CodemodeSandbox {
     override start(code: string, options: CodemodeRunOptions): CodemodeRun {
-        if (code.length > maxInputChars) throw new Error('Codemode script is too large');
+        if (code.length > maxScriptChars) {
+            throw new Error(
+                `Codemode script is too large: ${code.length} characters (maximum ${maxScriptChars}).`,
+            );
+        }
 
         code = prelude + code;
 
@@ -51,10 +57,16 @@ class SlushaCodemodeSandbox extends CodemodeSandbox {
             // Replay only with the same guest helpers as the original run.
             onStarted: (fingerprint) => options.onStarted?.(fingerprint + ':' + preludeVersion),
             onCall(call) {
-                if (call.id > maxCalls)
-                    throw new Error(`Codemode allows at most ${maxCalls} calls`);
-                if ((JSON.stringify(call.args)?.length ?? 0) > maxInputChars) {
-                    throw new Error('Codemode call arguments are too large');
+                if (call.id > maxCalls) {
+                    throw new Error(
+                        `Codemode allows at most ${maxCalls} calls per script. Call ${call.id} was rejected.`,
+                    );
+                }
+                const argsChars = JSON.stringify(call.args)?.length ?? 0;
+                if (argsChars > maxCallArgsChars) {
+                    throw new Error(
+                        `Codemode call ${call.id} arguments are too large: ${argsChars} JSON characters (maximum ${maxCallArgsChars}).`,
+                    );
                 }
                 options.onCall(call);
             },

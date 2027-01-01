@@ -40,7 +40,7 @@ import { isBusinessChatId } from '../bot/business';
 import { agentFilePath } from '../sandbox';
 import { conversationTelemetry } from '../telemetry';
 import { chatTraceHook, codemodeTraceHook } from '../telemetry/chat';
-import { createSlushaCodemode } from './codemode';
+import { codemodeLimits, createSlushaCodemode } from './codemode';
 import { utilityTools } from './utilities';
 import { fileTools } from './files';
 import { modelReasoningLevels } from './models';
@@ -718,7 +718,7 @@ function extension(
             section(
                 'javascript',
                 () =>
-                    'Codemode runs QuickJS, not Node or a browser. No imports, fetch or host files. Synchronous helpers: TextEncoder.encode and TextDecoder.decode (strict UTF-8 only; use new), Uint8Array.fromHex/fromBase64, bytes.toHex()/toBase64(), csv.parse(text) → string[][], csv.stringify(rows). Use tools.url, tools.digest, tools.random and tools.timezone via await. Scripts and results can be logged; never generate or handle private keys or secrets. Limit: 8 calls per script, 8192 characters each for source and per-call JSON.',
+                    `Codemode runs QuickJS, not Node or a browser. No imports, fetch or host files. Synchronous helpers: TextEncoder.encode and TextDecoder.decode (strict UTF-8 only; use new), Uint8Array.fromHex/fromBase64, bytes.toHex()/toBase64(), csv.parse(text) → string[][], csv.stringify(rows). Use tools.url, tools.digest, tools.random and tools.timezone via await. Scripts and results can be logged; never generate or handle private keys or secrets. ${codemodeLimits}`,
             ),
             section(
                 'slusha',

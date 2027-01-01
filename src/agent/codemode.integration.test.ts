@@ -121,11 +121,26 @@ test('Codemode is the only model-facing tool and chains scoped actions', async (
 
         await runScript(
             `await Promise.all(Array.from({ length: 9 }, () => tools.history({ query: 'batch' })));`,
-            'Codemode allows at most 8 calls',
+            'Codemode allows at most 8 calls per script. Call 9 was rejected.',
             { isError: true },
         );
         expect(calls.slice(6).every((call) => call === 'history:batch')).toBe(true);
         expect(calls.length).toBeLessThanOrEqual(14);
+
+        const script = "return 'at limit'; //".padEnd(16_384, 'x');
+        await runScript(script, 'at limit');
+        await runScript(
+            script + 'x',
+            'Codemode script is too large: 16385 characters (maximum 16384)',
+            {
+                isError: true,
+            },
+        );
+        await runScript(
+            `await tools.history({ query: 'x'.repeat(8181) });`,
+            'Codemode call 1 arguments are too large: 8193 JSON characters (maximum 8192)',
+            { isError: true },
+        );
 
         await runScript(`// @options: {"timeout_ms": 200}\nwhile (true) {}`, 'Script timed out', {
             isError: true,
