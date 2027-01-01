@@ -102,14 +102,20 @@ export function createTelegramPreviews({
         return Buffer.concat(chunks);
     }
 
-    async function downloadBytes(source: { file_id: string; file_size?: number }) {
+    async function downloadBytes(
+        source: { file_id: string; file_size?: number },
+        signal?: AbortSignal,
+    ) {
         if ((source.file_size ?? 0) > maxFileBytes) return undefined;
         const file = await available(api.getFile(source.file_id));
         if (!file?.file_path || (file.file_size ?? 0) > maxFileBytes) return undefined;
         let response: Response;
         try {
             response = await fetch(`${telegramApiRoot}/file/bot${botToken}/${file.file_path}`, {
-                signal: AbortSignal.timeout(10_000),
+                redirect: 'error',
+                signal: signal
+                    ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+                    : AbortSignal.timeout(10_000),
             });
         } catch {
             // Never propagate fetch errors that may embed the bot token URL.
@@ -193,5 +199,5 @@ export function createTelegramPreviews({
 
         return previews.filter((preview) => preview !== undefined);
     }
-    return { load, voice };
+    return { load, voice, downloadBytes };
 }

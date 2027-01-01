@@ -60,6 +60,7 @@
               bun
               direnv
               ffmpeg
+              librsvg
               git
               nix-direnv
               bore-cli

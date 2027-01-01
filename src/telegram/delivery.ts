@@ -178,19 +178,30 @@ export function createTelegramDelivery(db: Db, api: Api) {
 
     async function sendFile(
         chatId: number,
-        file: { filename: string; content: string },
+        file: { filename: string; content: string | Buffer; photo?: boolean; caption?: string },
         options: Parameters<Api['sendDocument']>[2],
     ) {
-        const document = new InputFile(Buffer.from(file.content), file.filename);
+        const bytes = typeof file.content === 'string' ? Buffer.from(file.content) : file.content;
+        if (bytes.length > (file.photo ? 10 : 20) * 1024 * 1024)
+            throw new Error('File too large for delivery');
+        const document = new InputFile(bytes, file.filename);
         try {
+            if (file.photo) {
+                const png = bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
+                const jpeg = bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
+                if (!png && !jpeg) throw new Error('Expected PNG or JPEG');
+                return await api.sendPhoto(chatId, document, { ...options, caption: file.caption });
+            }
             return await api.sendDocument(chatId, document, options);
         } catch (error) {
             if (!(error instanceof GrammyError)) throw error;
             if (
                 error.error_code === 400 &&
-                /document|chat_send_docs_forbidden/i.test(error.description)
+                /document|photo|image_process_failed|chat_send_docs_forbidden/i.test(
+                    error.description,
+                )
             )
-                throw new Error('Telegram rejected this document');
+                throw new Error('Telegram rejected this file');
             return failDelivery(chatId, options?.business_connection_id, error);
         }
     }

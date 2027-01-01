@@ -67,6 +67,40 @@ test.skipIf(!databaseUrl)(
 );
 
 test.skipIf(!databaseUrl)(
+    'file exchange is scoped, preserves bytes and refuses links or overwrites',
+    async () => {
+        await withSchema(async (db) => {
+            const sandbox = createSandbox({ db });
+            const key = { chatId: 1 };
+            try {
+                const bytes = Buffer.from([255, 0, 254]);
+                await sandbox.addFile(key, 'photo.jpg', bytes);
+                expect(
+                    sandbox.addFile(key, 'photo.jpg', Buffer.from('overwritten')),
+                ).rejects.toThrow('already exists');
+                expect(sandbox.addFile(key, '../agent.md', bytes)).rejects.toThrow('filename');
+                expect(sandbox.readFile({ chatId: 2 }, 'photo.jpg')).rejects.toThrow(
+                    'regular file',
+                );
+                await sandbox.execute({
+                    ...key,
+                    command: 'echo test > ~/agent.md; ln -s ~/agent.md /files/link.txt',
+                });
+                expect(await sandbox.readFile(key, 'photo.jpg')).toEqual(bytes);
+                expect(sandbox.readFile(key, 'link.txt')).rejects.toThrow('regular file');
+                await sandbox.execute({
+                    ...key,
+                    command: 'rm -rf /files; ln -s /home/user /files',
+                });
+                expect(sandbox.addFile(key, 'other.txt', bytes)).rejects.toThrow('directory');
+            } finally {
+                await sandbox.close();
+            }
+        });
+    },
+);
+
+test.skipIf(!databaseUrl)(
     'execution, persistence, isolation, JavaScript and network policy',
     async () => {
         await withSchema(async (db) => {

@@ -9,7 +9,7 @@ import { createTelegramDelivery } from '../telegram/delivery';
 import { createTelegramPreviews } from '../telegram/previews';
 import { createTelegramTyping } from '../telegram/typing';
 import { findBusinessChat, isBusinessChatId } from './business';
-import { createAgentActions, createShell } from './actions';
+import { createAgentActions, createWorkspace } from './actions';
 import { createConversationHandler } from './conversation';
 import { createRuns } from './runs';
 import { defaultGroupReplyAgeMs } from './pending-replies';
@@ -56,7 +56,7 @@ export async function openBotRuntime(options: RuntimeOptions) {
         stickers,
         readPage,
         creatorId,
-        shell: createShell(db, settings, sandbox),
+        ...createWorkspace(db, settings, sandbox, previews),
     });
 
     const storage = await PostgresStorage.open(sql);

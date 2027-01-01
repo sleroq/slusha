@@ -64,6 +64,7 @@ function langfusePreview(name: string, attributes: Attributes, status: 'ok' | 'e
             (toolName === 'send_reply' ||
                 toolName === 'send_dm' ||
                 toolName === 'send_file' ||
+                toolName === 'send_image' ||
                 toolName === 'send_sticker') &&
             toolCallId &&
             delivered

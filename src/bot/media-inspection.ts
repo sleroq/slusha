@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { AgentActions } from '../agent';
+import type { AgentActions, AgentKey } from '../agent';
 import type { Db } from '../db/client';
 import { events } from '../db/schema';
 import { lookupStickerLabels } from '../stickers';
@@ -34,6 +34,34 @@ function cleanMetadata(value: Json): Json {
     );
 }
 
+export async function visibleMediaMessage(db: Db, key: AgentKey, targetRef: string) {
+    const messageId = parseMessageRef(targetRef);
+    if (!Number.isSafeInteger(messageId) || messageId <= 0)
+        throw new Error(`Invalid message reference: ${targetRef}`);
+    const [event] = await db
+        .select()
+        .from(events)
+        .where(
+            and(
+                eq(events.messageId, messageId),
+                inArray(events.kind, ['message', 'edit', 'bot_message']),
+                historyScope(key),
+            ),
+        )
+        .orderBy(desc(events.id))
+        .limit(1);
+    if (!event) throw new Error(`Message ${targetRef} is not available in this conversation`);
+    const payload =
+        event.kind === 'edit'
+            ? z.object({ message: z.json() }).parse(event.payload).message
+            : event.payload;
+    const message = storedMessage.parse(payload);
+    if (!isBusinessChatId(key.chatId) && isCommand(message))
+        throw new Error(`Message ${targetRef} is not available in this conversation`);
+
+    return { message, event, payload, messageId };
+}
+
 export function createMessageInspector({
     db,
     previews,
@@ -43,30 +71,11 @@ export function createMessageInspector({
 }): NonNullable<AgentActions['inspectMessage']> {
     return async (key, input, context) => {
         context.signal?.throwIfAborted();
-        const messageId = parseMessageRef(input.targetRef);
-        if (!Number.isSafeInteger(messageId) || messageId <= 0)
-            throw new Error(`Invalid message reference: ${input.targetRef}`);
-        const [event] = await db
-            .select()
-            .from(events)
-            .where(
-                and(
-                    eq(events.messageId, messageId),
-                    inArray(events.kind, ['message', 'edit', 'bot_message']),
-                    historyScope(key),
-                ),
-            )
-            .orderBy(desc(events.id))
-            .limit(1);
-        if (!event)
-            throw new Error(`Message ${input.targetRef} is not available in this conversation`);
-        const payload =
-            event.kind === 'edit'
-                ? z.object({ message: z.json() }).parse(event.payload).message
-                : event.payload;
-        const message = storedMessage.parse(payload);
-        if (!isBusinessChatId(key.chatId) && isCommand(message))
-            throw new Error(`Message ${input.targetRef} is not available in this conversation`);
+        const { event, messageId, message, payload } = await visibleMediaMessage(
+            db,
+            key,
+            input.targetRef,
+        );
 
         const reactionRows = await db
             .select()

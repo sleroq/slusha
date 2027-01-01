@@ -6,6 +6,9 @@ import type { Db } from '../db/client';
 import { events } from '../db/schema';
 import type { LinkReadOptions } from '../link-reader/client';
 import type { createSandbox } from '../sandbox';
+import { renderSvg } from '../sandbox/svg';
+import type { createTelegramPreviews } from '../telegram/previews';
+import { visibleMediaMessage } from './media-inspection';
 import type { Settings } from '../settings';
 import type { Stickers } from '../stickers';
 import { traceDeliveredReplies } from '../telemetry/chat';
@@ -167,8 +170,13 @@ async function resolveDeliveryTarget(
     return { destination, telegramChatId: destination.chatId, directMessage, sendOptions };
 }
 
-export function createShell(db: Db, settings: Settings, sandbox: ReturnType<typeof createSandbox>) {
-    return async function shell(key: AgentKey, command: string) {
+export function createWorkspace(
+    db: Db,
+    settings: Settings,
+    sandbox: ReturnType<typeof createSandbox>,
+    previews: ReturnType<typeof createTelegramPreviews>,
+) {
+    async function access(key: AgentKey) {
         let settingsChatId = key.chatId;
         let settingsUserId = 0;
         if (isBusinessChatId(key.chatId)) {
@@ -179,12 +187,58 @@ export function createShell(db: Db, settings: Settings, sandbox: ReturnType<type
         }
         const effective = await settings.resolve(settingsChatId, settingsUserId);
         if (!effective.shellEnabled) throw new Error('Shell is disabled in this chat');
-        const result = await sandbox.execute({
-            chatId: key.chatId,
-            command,
-            javascriptEnabled: effective.javascriptEnabled,
-        });
-        return `${result.stdout}\n${result.stderr}\nExit code: ${result.exitCode}`;
+        return effective;
+    }
+
+    async function importFile(
+        key: AgentKey,
+        { targetRef, filename }: { targetRef: string; filename: string },
+        signal?: AbortSignal,
+    ) {
+        await access(key);
+        const { message } = await visibleMediaMessage(db, key, targetRef);
+        const source = message.document ?? message.photo?.at(-1);
+        if (!source || message.has_protected_content || message.paid_media)
+            throw new Error('No downloadable document or photo on this message');
+        signal?.throwIfAborted();
+        // Never leak Telegram credentials through network error messages.
+        const bytes = await previews.downloadBytes(source, signal).catch(() => undefined);
+        signal?.throwIfAborted();
+        if (!bytes?.length) throw new Error('File unavailable, empty or over 20 MiB');
+        return sandbox.addFile(key, filename, bytes);
+    }
+
+    async function render(
+        key: AgentKey,
+        { svg, source, filename, size }: Parameters<NonNullable<AgentActions['renderSvg']>>[1],
+        signal?: AbortSignal,
+    ) {
+        await access(key);
+        if ((svg === undefined) === (source === undefined))
+            throw new Error('Provide either svg or source');
+        const bytes = svg !== undefined ? Buffer.from(svg) : await sandbox.readFile(key, source!);
+        const png = await renderSvg(bytes, size ?? 1280, signal);
+        return sandbox.addFile(key, filename, png);
+    }
+
+    return {
+        async shell(key: AgentKey, command: string) {
+            const effective = await access(key);
+            const result = await sandbox.execute({
+                chatId: key.chatId,
+                command,
+                javascriptEnabled: effective.javascriptEnabled,
+            });
+            return `${result.stdout}\n${result.stderr}\nExit code: ${result.exitCode}`;
+        },
+        files: {
+            importFile,
+            renderSvg: render,
+            async read(key: AgentKey, filename: string) {
+                await access(key);
+                return sandbox.readFile(key, filename);
+            },
+        },
     };
 }
 
@@ -197,6 +251,7 @@ export function createAgentActions(options: {
     delivery?: ReturnType<typeof createTelegramDelivery>;
     creatorId?: number;
     shell(key: AgentKey, command: string): Promise<string>;
+    files?: ReturnType<typeof createWorkspace>['files'];
     readPage?: (url: string, options?: LinkReadOptions) => Promise<string>;
 }): AgentActions {
     const { db, api, settings, readPage, stickers, creatorId } = options;
@@ -268,13 +323,23 @@ export function createAgentActions(options: {
                       return 'Sent to the creator in a private chat';
                   }
                 : undefined,
+        importFile: options.files?.importFile,
+        renderSvg: options.files?.renderSvg,
         async sendFile(key, input, telemetry, signal) {
             const { destination, telegramChatId, directMessage, sendOptions } =
                 await resolveDeliveryTarget(db, settings, key, input);
+            const content = input.content ?? (await options.files?.read(key, input.filename));
+            if (!content) throw new Error('File not available');
             signal?.throwIfAborted();
-            const sent = await delivery.sendFile(telegramChatId, input, sendOptions);
+            const sent = await delivery.sendFile(
+                telegramChatId,
+                { ...input, content },
+                sendOptions,
+            );
             options.typing.stop(key);
-            traceDeliveredReplies(telemetry, [`[file: ${input.filename}]`]);
+            traceDeliveredReplies(telemetry, [
+                `[${input.photo ? 'image' : 'file'}: ${input.filename}]`,
+            ]);
             await rememberDelivery(
                 db,
                 destination,

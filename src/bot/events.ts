@@ -31,6 +31,7 @@ const messageContent = previewFields.extend({
     ...serviceFields.shape,
     message_id: z.number(),
     is_topic_message: z.boolean().optional(),
+    has_protected_content: z.boolean().optional(),
     from: z
         .object({
             id: z.number().optional(),

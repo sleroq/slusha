@@ -134,6 +134,13 @@ async function restore(fs: InMemoryFs, entries: Entry[]): Promise<void> {
     }
 }
 
+// Only exchange regular files under /files. Do not resolve model-supplied paths or links.
+function exchangePath(name: string) {
+    if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,99}$/u.test(name))
+        throw new Error('Expected a simple filename, not a path');
+    return '/files/' + name;
+}
+
 function validateChatId(scope: SandboxScope): number {
     if (!Number.isSafeInteger(scope.chatId)) throw new Error('Invalid sandbox scope');
     return scope.chatId;
@@ -164,7 +171,52 @@ export function createSandbox({ db, readMembersReport }: SandboxOptions) {
         return snapshotSchema.parse(JSON.parse(gunzipSync(stored.snapshot).toString('utf8')));
     }
 
+    async function save(chatId: number, fs: InMemoryFs, beforeJson?: string) {
+        const entries = await snapshot(fs);
+        const json = JSON.stringify(entries);
+        if (json !== beforeJson) {
+            const compressed = gzipSync(Buffer.from(json, 'utf8'));
+            await db
+                .insert(workspaces)
+                .values({ chatId, snapshot: compressed, updatedAt: new Date() })
+                .onConflictDoUpdate({
+                    target: workspaces.chatId,
+                    set: { snapshot: compressed, updatedAt: new Date() },
+                });
+        }
+        agentFileCache.set(chatId, extractAgentFile(entries));
+    }
+
     return {
+        async readFile(scope: SandboxScope, filename: string) {
+            const chatId = validateChatId(scope);
+            const path = exchangePath(filename);
+            return run(chatId, async () => {
+                const file = (await loadSnapshot(chatId))?.find((entry) => entry.path === path);
+                if (file?.type !== 'file' || !file.content)
+                    throw new Error('Expected a nonempty regular file in /files');
+                return Buffer.from(file.content, 'base64');
+            });
+        },
+        async addFile(scope: SandboxScope, filename: string, bytes: Uint8Array) {
+            const chatId = validateChatId(scope);
+            const path = exchangePath(filename);
+            return run(chatId, async () => {
+                const fs = new InMemoryFs({}, { maxTotalBytes: contentLimit });
+                const entries = await loadSnapshot(chatId);
+                if (entries) await restore(fs, entries);
+                else new Bash({ fs, javascript: true });
+                const paths = fs.getAllPaths();
+                if (paths.includes(path))
+                    throw new Error('File already exists; choose a different name');
+                if (!paths.includes('/files')) await fs.mkdir('/files');
+                if (!(await fs.lstat('/files')).isDirectory)
+                    throw new Error('/files must be a directory');
+                await fs.writeFile(path, bytes);
+                await save(chatId, fs);
+                return { path, bytes: bytes.byteLength };
+            });
+        },
         async readAgentFile(scope: SandboxScope): Promise<string | undefined> {
             const chatId = validateChatId(scope);
             if (closed) throw new Error('Sandbox is closed');
@@ -233,20 +285,7 @@ export function createSandbox({ db, readMembersReport }: SandboxOptions) {
                     result = { stdout: '', stderr: `${error.message}\n`, exitCode: 1 };
                 }
 
-                const nextEntries = await snapshot(fs);
-                const afterJson = JSON.stringify(nextEntries);
-                if (afterJson !== beforeJson) {
-                    const compressed = gzipSync(Buffer.from(afterJson, 'utf8'));
-                    await db
-                        .insert(workspaces)
-                        .values({ chatId, snapshot: compressed, updatedAt: new Date() })
-                        .onConflictDoUpdate({
-                            target: workspaces.chatId,
-                            set: { snapshot: compressed, updatedAt: new Date() },
-                        });
-                }
-
-                agentFileCache.set(chatId, extractAgentFile(nextEntries));
+                await save(chatId, fs, beforeJson);
                 return result;
             });
         },

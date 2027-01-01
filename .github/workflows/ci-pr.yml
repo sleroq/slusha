@@ -47,6 +47,8 @@ jobs:
               run: bun run lint
             - name: Typecheck
               run: bun run check
+            - name: Install SVG renderer
+              run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
             - name: Test
               run: bun test src
             - name: Web check and build

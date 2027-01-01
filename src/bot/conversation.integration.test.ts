@@ -56,6 +56,7 @@ type TelegramFailures = {
     chatInfo?: (chatId: number) => ChatFullInfo | undefined;
     files?: string[];
     documents?: FormData[];
+    photos?: FormData[];
     customEmojiRequests?: string[][];
     onChatAction?: (signal: AbortSignal) => Promise<void>;
     onSendMessage?: () => void;
@@ -145,6 +146,26 @@ async function appFixture(
         const api = new Api('123:test', {
             fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
                 const request = new Request(input, init);
+
+                if (request.url.endsWith('/sendPhoto')) {
+                    telegram.photos?.push(await request.formData());
+                    return Response.json({
+                        ok: true,
+                        result: {
+                            message_id: 1002,
+                            date: Math.floor(Date.now() / 1000),
+                            chat: privateChat,
+                            photo: [
+                                {
+                                    file_id: 'photo',
+                                    file_unique_id: 'unique-photo',
+                                    width: 320,
+                                    height: 160,
+                                },
+                            ],
+                        },
+                    });
+                }
 
                 if (request.url.endsWith('/sendDocument')) {
                     const body = await request.formData();
@@ -507,6 +528,102 @@ test.skipIf(!databaseUrl)(
             expect(reminderIndex(transcript[3]!)).toBe(-1);
             expect(sent.map((item) => item.text)).toEqual(['one bot message']);
         });
+    },
+);
+
+test.skipIf(!databaseUrl)(
+    'workspace imports a document, exports transformed data and sends a rendered chart',
+    async () => {
+        const csv = 'private-row,1\n'.repeat(2000);
+        const source = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            fetch: () => new Response(csv),
+        });
+        const app = await appFixture({}, undefined, undefined, undefined, undefined, {
+            telegramApiRoot: source.url.origin,
+            transcribe: async () => undefined,
+            audioModels: [],
+        });
+        try {
+            const { faux, telegram, processUpdate, db, actions } = app;
+            const documents: FormData[] = [],
+                photos: FormData[] = [];
+            telegram.documents = documents;
+            telegram.photos = photos;
+            const code = `
+            const result = await tools.import_file({ targetRef:'m1',filename:'rows.csv' });
+            if (result.bytes !== ${csv.length} || result.path !== '/files/rows.csv') throw Error('import failed');
+            await tools.shell({command:'cut -d, -f1 /files/rows.csv > /files/labels.txt'});
+            await tools.send_file({filename:'labels.txt'});
+            await tools.render_svg({filename:'chart.png',size:320,svg:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="100" height="50" fill="blue"/></svg>'});
+            await tools.send_image({filename:'chart.png',targetRef:'m1',caption:'Results'});
+        `;
+            faux.setResponses([
+                fauxAssistantMessage([fauxToolCall('codemode', { code })], {
+                    stopReason: 'toolUse',
+                }),
+                ({ messages }) => {
+                    expect(JSON.stringify(messages)).not.toContain('private-row');
+                    expect(messages.at(-1)).toMatchObject({ role: 'toolResult', isError: false });
+                    return fauxAssistantMessage([]);
+                },
+            ]);
+
+            await processUpdate({
+                update_id: 1,
+                message: {
+                    ...message(1, 'process this file'),
+                    document: { file_id: 'rows', file_unique_id: 'unique', file_name: 'rows.csv' },
+                },
+            });
+            expect(documents).toHaveLength(1);
+            expect(photos).toHaveLength(1);
+            async function uploaded(body: FormData, key: string) {
+                const ref = z.string().parse(body.get(key));
+                const file = body.get(ref.slice('attach://'.length));
+                if (!(file instanceof File)) throw Error('Missing upload');
+                return Buffer.from(await file.arrayBuffer());
+            }
+            expect((await uploaded(documents[0]!, 'document')).toString()).toBe(
+                'private-row\n'.repeat(2000),
+            );
+            const photo = photos[0]!;
+            expect(photo.get('caption')).toBe('Results');
+            expect(photo.get('reply_parameters')).toBe('{"message_id":1}');
+            const png = await uploaded(photo, 'photo');
+            expect(png.readUInt32BE(16)).toBe(320);
+            expect(png.readUInt32BE(20)).toBe(160);
+            expect(
+                (
+                    await db
+                        .select()
+                        .from(events)
+                        .where(eq(events.kind, 'bot_message'))
+                        .orderBy(events.messageId)
+                ).map((row) => row.messageId),
+            ).toEqual([1001, 1002]);
+            const key = { chatId: 42, topicId: 0 };
+            expect(
+                actions.importFile!(
+                    { ...key, topicId: 7 },
+                    { targetRef: 'm1', filename: 'other.csv' },
+                ),
+            ).rejects.toThrow('not available');
+            expect(
+                actions.renderSvg!(key, {
+                    filename: 'unsafe.png',
+                    svg: '<svg><image href="file:///etc/hosts"/></svg>',
+                }),
+            ).rejects.toThrow('standalone');
+            await app.settings.setOption({ scope: 'global' }, 'shellEnabled', false);
+            expect(actions.sendFile!(key, { filename: 'chart.png', photo: true })).rejects.toThrow(
+                'Shell is disabled',
+            );
+        } finally {
+            await source.stop(true);
+            await app.close();
+        }
     },
 );
 

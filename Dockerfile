@@ -17,7 +17,7 @@ RUN bun install --frozen-lockfile --production
 
 FROM base
 ENV NODE_ENV=production BACKUP_DIR=/app/backups
-RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg postgresql-client-17 \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg librsvg2-bin fonts-dejavu-core util-linux postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o bun -g bun /app/backups \
     && install -d -m 0700 -o bun -g bun /app/link-reader
