@@ -45,7 +45,7 @@
             cacheHash =
               {
                 aarch64-linux = "sha256-fa0XPeNnH4+CpqB+GbPGr+Qte1Crn8EMYzPChJlQc8s=";
-                x86_64-linux = "sha256-rRbd6xoa3azZi5OVRWSgWPiX6Cj0BotNeR2GAHsM0IY=";
+                x86_64-linux = "sha256-M2t7vIMYluQa1EwAMA8lAVm2k6N/EklOV3e7Ly9M46A=";
               }
               .${system};
           };
