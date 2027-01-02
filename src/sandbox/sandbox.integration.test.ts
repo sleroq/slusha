@@ -55,7 +55,7 @@ test.skipIf(!databaseUrl)(
                 await db.execute(
                     'ALTER TABLE workspaces ADD CONSTRAINT reject_write CHECK (false) NOT VALID',
                 );
-                expect(
+                await expect(
                     sandbox.execute({ ...scope, command: 'echo unsaved > ~/agent.md' }),
                 ).rejects.toThrow();
                 expect(await sandbox.readAgentFile(scope)).toBe('saved');
@@ -75,11 +75,13 @@ test.skipIf(!databaseUrl)(
             try {
                 const bytes = Buffer.from([255, 0, 254]);
                 await sandbox.addFile(key, 'photo.jpg', bytes);
-                expect(
+                await expect(
                     sandbox.addFile(key, 'photo.jpg', Buffer.from('overwritten')),
                 ).rejects.toThrow('already exists');
-                expect(sandbox.addFile(key, '../agent.md', bytes)).rejects.toThrow('filename');
-                expect(sandbox.readFile({ chatId: 2 }, 'photo.jpg')).rejects.toThrow(
+                await expect(sandbox.addFile(key, '../agent.md', bytes)).rejects.toThrow(
+                    'filename',
+                );
+                await expect(sandbox.readFile({ chatId: 2 }, 'photo.jpg')).rejects.toThrow(
                     'regular file',
                 );
                 await sandbox.execute({
@@ -87,12 +89,12 @@ test.skipIf(!databaseUrl)(
                     command: 'echo test > ~/agent.md; ln -s ~/agent.md /files/link.txt',
                 });
                 expect(await sandbox.readFile(key, 'photo.jpg')).toEqual(bytes);
-                expect(sandbox.readFile(key, 'link.txt')).rejects.toThrow('regular file');
+                await expect(sandbox.readFile(key, 'link.txt')).rejects.toThrow('regular file');
                 await sandbox.execute({
                     ...key,
                     command: 'rm -rf /files; ln -s /home/user /files',
                 });
-                expect(sandbox.addFile(key, 'other.txt', bytes)).rejects.toThrow('directory');
+                await expect(sandbox.addFile(key, 'other.txt', bytes)).rejects.toThrow('directory');
             } finally {
                 await sandbox.close();
             }

@@ -4,7 +4,7 @@ on:
     pull_request:
     push:
         branches:
-            - main
+            - master
 
 concurrency:
     group: ci-docker-${{ github.workflow }}-${{ github.ref }}
@@ -24,3 +24,13 @@ jobs:
 
             - name: Build Docker image
               run: docker build -t slusha-ci:${{ github.sha }} .
+
+    linux-bun-cache:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: cachix/install-nix-action@v32.1.1
+            - name: Verify the Linux Bun cache hash
+              run: nix build .#bun-cache --no-link --max-jobs 1 --cores 2

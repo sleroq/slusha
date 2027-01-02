@@ -44,8 +44,8 @@
             inherit (pkgs) bun;
             cacheHash =
               {
-                aarch64-linux = "sha256-V08OE+xqkz+6l3Z9gGWSYQnJgHslkpjEpymKO+/F0F8=";
-                x86_64-linux = "sha256-IYv8VIkl7gvhB4YGisZtQ2ArdSMBlnkSzWETbLs9TyQ=";
+                aarch64-linux = "sha256-fa0XPeNnH4+CpqB+GbPGr+Qte1Crn8EMYzPChJlQc8s=";
+                x86_64-linux = "sha256-rRbd6xoa3azZi5OVRWSgWPiX6Cj0BotNeR2GAHsM0IY=";
               }
               .${system};
           };

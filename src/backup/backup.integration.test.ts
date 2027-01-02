@@ -104,7 +104,7 @@ test.skipIf(!available)(
             await sourceSessions.close();
             sourceSessions = undefined;
 
-            expect(
+            await expect(
                 restoreBackup({
                     databaseUrl: targetUrl.toString(),
                     backupSet,
@@ -152,7 +152,7 @@ test.skipIf(!available)(
 
             const badSet = join(dir, 'invalid-set');
             await mkdir(badSet);
-            expect(
+            await expect(
                 restoreBackup({
                     databaseUrl: targetUrl.toString(),
                     backupSet: badSet,

@@ -51,7 +51,7 @@ export function createTelegramAdapter(callbacks: {
             }
         }
         applyColorScheme(themeParams.isDark());
-        cleanups.push(themeParams.isDark.sub(applyColorScheme));
+        cleanups.push(themeParams.isDark.subscribe(applyColorScheme));
     }
 
     function mount() {
@@ -80,60 +80,57 @@ export function createTelegramAdapter(callbacks: {
             dispose();
             throw new Error('Open this app in Telegram to continue.');
         }
-        themeParams.mount.ifAvailable();
+        themeParams.mount();
         bindTheme();
-        const themeBinding = themeParams.bindCssVars.ifAvailable();
-        if (themeBinding.ok) cleanups.push(themeBinding.data);
+        cleanups.push(themeParams.bindCssVars());
 
-        miniApp.mount.ifAvailable();
-        const miniAppBinding = miniApp.bindCssVars.ifAvailable();
-        if (miniAppBinding.ok) cleanups.push(miniAppBinding.data);
-        miniApp.setHeaderColor.ifAvailable('secondary_bg_color');
-        miniApp.setBgColor.ifAvailable('secondary_bg_color');
-        miniApp.setBottomBarColor.ifAvailable('bottom_bar_bg_color');
-        miniApp.ready.ifAvailable();
-        closingBehavior.mount.ifAvailable();
+        if (miniApp.isSupported()) {
+            miniApp.mount();
+            cleanups.push(miniApp.bindCssVars());
+            if (miniApp.setHeaderColor.isSupported()) miniApp.setHeaderColor('secondary_bg_color');
+            if (miniApp.setBgColor.isSupported()) miniApp.setBgColor('secondary_bg_color');
+            if (miniApp.setBottomBarColor.isSupported())
+                miniApp.setBottomBarColor('bottom_bar_bg_color');
+        }
+        miniApp.ready();
+        if (closingBehavior.isSupported()) closingBehavior.mount();
 
-        if (backButton.mount.isAvailable()) {
+        if (backButton.isSupported()) {
             backButton.mount();
             nativeBack = true;
-            const listener = backButton.onClick.ifAvailable(callbacks.onBack);
-            if (listener.ok) cleanups.push(listener.data);
+            cleanups.push(backButton.onClick(callbacks.onBack));
         }
-        if (mainButton.mount.isAvailable()) {
+        if (mainButton.isSupported()) {
             mainButton.mount();
             nativeMain = true;
-            const listener = mainButton.onClick.ifAvailable(callbacks.onMain);
-            if (listener.ok) cleanups.push(listener.data);
+            cleanups.push(mainButton.onClick(callbacks.onMain));
         }
 
-        const viewportMount = viewport.mount.ifAvailable();
-        if (viewportMount.ok) {
-            void Promise.resolve(viewportMount.data)
-                .then(() => {
-                    if (disposed) return;
-                    const binding = viewport.bindCssVars.ifAvailable();
-                    if (binding.ok) cleanups.push(binding.data);
-                    viewport.expand.ifAvailable();
-                })
-                .catch(() => {
-                    // Viewport support is optional and must not prevent config loading.
-                });
-        }
+        void viewport
+            .mount()
+            .then(() => {
+                if (disposed) return;
+                cleanups.push(viewport.bindCssVars());
+                viewport.expand();
+            })
+            .catch(() => {
+                // Viewport support is optional and must not prevent config loading.
+            });
         return auth;
     }
 
     function sync(chrome: TelegramChrome) {
-        if (chrome.confirmClosing) {
-            closingBehavior.enableConfirmation.ifAvailable();
-        } else closingBehavior.disableConfirmation.ifAvailable();
+        if (closingBehavior.isMounted()) {
+            if (chrome.confirmClosing) closingBehavior.enableConfirmation();
+            else closingBehavior.disableConfirmation();
+        }
 
         if (nativeBack) {
-            if (chrome.backVisible) backButton.show.ifAvailable();
-            else backButton.hide.ifAvailable();
+            if (chrome.backVisible) backButton.show();
+            else backButton.hide();
         }
         if (nativeMain) {
-            mainButton.setParams.ifAvailable({
+            mainButton.setParams({
                 text: chrome.main.text,
                 isVisible: chrome.main.visible,
                 isEnabled: chrome.main.enabled,
@@ -143,17 +140,18 @@ export function createTelegramAdapter(callbacks: {
     }
 
     function notifySuccess() {
-        hapticFeedback.notificationOccurred.ifAvailable('success');
+        if (mounted && !disposed && hapticFeedback.isSupported())
+            hapticFeedback.notificationOccurred('success');
     }
 
     function dispose() {
         if (disposed) return;
         disposed = true;
-        closingBehavior.disableConfirmation.ifAvailable();
-        if (nativeBack) backButton.hide.ifAvailable();
+        if (closingBehavior.isMounted()) closingBehavior.disableConfirmation();
+        if (nativeBack) backButton.hide();
         if (nativeMain) {
-            mainButton.disable.ifAvailable();
-            mainButton.hide.ifAvailable();
+            mainButton.disable();
+            mainButton.hide();
         }
         for (const cleanup of cleanups.reverse()) cleanup();
         if (mainButton.isMounted()) mainButton.unmount();

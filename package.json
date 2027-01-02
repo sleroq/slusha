@@ -2,7 +2,7 @@
     "name": "slusha",
     "private": true,
     "type": "module",
-    "packageManager": "bun@1.4.5",
+    "packageManager": "bun@1.5.0",
     "workspaces": [
         "web",
         "packages/*"
@@ -20,35 +20,38 @@
         "lint:fix": "oxlint --deny-warnings --fix src shared web packages oxlint.config.ts"
     },
     "dependencies": {
-        "@earendil-works/chord": "1.10.0",
-        "@earendil-works/pi-ai": "1.10.0",
-        "@earendil-works/pi-codemode": "1.10.0",
-        "@earendil-works/pi-durable": "1.10.0",
-        "@earendil-works/pi-mcp": "1.10.0",
-        "@earendil-works/pi-schema": "1.10.0",
-        "@earendil-works/pi-telemetry": "1.10.0",
-        "@langfuse/otel": "6.2.0",
-        "@opentelemetry/api": "1.9.0",
+        "@earendil-works/chord": "1.12.0",
+        "@earendil-works/pi-ai": "1.12.0",
+        "@earendil-works/pi-codemode": "1.12.0",
+        "@earendil-works/pi-durable": "1.12.0",
+        "@earendil-works/pi-mcp": "1.12.0",
+        "@earendil-works/pi-schema": "1.12.0",
+        "@earendil-works/pi-telemetry": "1.12.0",
+        "@langfuse/otel": "6.3.0",
+        "@opentelemetry/api": "1.10.0",
         "@opentelemetry/exporter-trace-otlp-http": "0.223.3",
         "@opentelemetry/sdk-trace": "2.12.2",
         "@tma.js/init-data-node": "2.0.8",
         "abort-controller": "3.0.0",
         "defuddle": "0.19.13",
         "drizzle-orm": "0.45.4",
-        "grammy": "1.48.0",
+        "grammy": "1.48.1",
         "ipaddr.js": "2.5.0",
         "just-bash": "3.6.5",
         "linkedom": "0.18.15",
-        "postgres": "4.3.0",
+        "postgres": "4.4.0",
         "telegram-md-entities": "0.9.1",
         "zod": "4.6.7"
     },
     "devDependencies": {
-        "@types/bun": "1.4.5",
-        "drizzle-kit": "0.31.11",
-        "typescript": "7.0.2",
-        "oxlint": "1.98.0",
+        "@types/bun": "1.5.0",
+        "typescript": "7.1.2",
+        "oxlint": "1.100.0",
         "eslint-plugin-solid": "0.20.1",
-        "oxlint-tsgolint": "7.0.2009"
+        "oxlint-tsgolint": "7.1.2000"
+    },
+    "overrides": {
+        "domutils": "4.2.0",
+        "parse5": "8.1.1"
     }
 }

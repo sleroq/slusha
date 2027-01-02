@@ -99,18 +99,18 @@ test.skipIf(!databaseUrl)(
                 node: { id: 13, definition: { name: 'Bob', scenario: 'A scene' } },
             });
             await characters.select(-2, 13, 42);
-            expect(characters.select(-1, 14, 42)).rejects.toThrow('different character');
+            await expect(characters.select(-1, 14, 42)).rejects.toThrow('different character');
             card = JSON.stringify({
                 node: { id: 14, definition: { name: 'Too long', personality: 'x'.repeat(32_001) } },
             });
-            expect(characters.select(-1, 14, 42)).rejects.toThrow();
+            await expect(characters.select(-1, 14, 42)).rejects.toThrow();
             card = JSON.stringify({
                 node: { id: 14, definition: { name: 'Invalid', scenario: 5 } },
             });
-            expect(characters.select(-1, 14, 42)).rejects.toThrow();
+            await expect(characters.select(-1, 14, 42)).rejects.toThrow();
             expect(await characters.get(-1)).toEqual(selected);
             search = JSON.stringify({ data: { nodes: [{ id: 'bad', name: 'Invalid' }] } });
-            expect(characters.search('bad')).rejects.toThrow();
+            await expect(characters.search('bad')).rejects.toThrow();
             await characters.clear(-1);
             expect(await characters.get(-1)).toBeUndefined();
             expect((await characters.get(-2))?.name).toBe('Bob');
@@ -122,7 +122,7 @@ test.skipIf(!databaseUrl)(
                 generateNames: async () => ['Мира'],
                 fetch: request,
             });
-            expect(reopened.get(-2)).rejects.toThrow();
+            await expect(reopened.get(-2)).rejects.toThrow();
         } finally {
             await close();
             await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
@@ -209,7 +209,7 @@ test.skipIf(!databaseUrl)(
                 generateNames: async () => legacyNames,
                 fetch: fetchCard,
             });
-            expect(oversized.select(-1, 13, 42)).rejects.toThrow();
+            await expect(oversized.select(-1, 13, 42)).rejects.toThrow();
             expect(await oversized.get(-1)).toEqual(selected);
 
             const invalid = fauxAssistantMessage('not json');
@@ -232,7 +232,7 @@ test.skipIf(!databaseUrl)(
             const failed = fauxAssistantMessage('', { stopReason: 'error' });
             failed.usage = { ...failed.usage, input: 2, output: 3, cacheRead: 1 };
             faux.setResponses([failed]);
-            expect(characters.select(-1, 13, 42)).rejects.toThrow();
+            await expect(characters.select(-1, 13, 42)).rejects.toThrow();
             expect(await characters.get(-1)).toEqual(selected);
 
             const rows = await sql.unsafe(
@@ -257,7 +257,7 @@ test.skipIf(!databaseUrl)(
                 fetch: fetchCard,
             });
             const count = faux.state.callCount;
-            expect(exhausted.select(-1, 14, 42)).rejects.toThrow('Budget exhausted');
+            await expect(exhausted.select(-1, 14, 42)).rejects.toThrow('Budget exhausted');
             expect(faux.state.callCount).toBe(count);
             await sql.unsafe(
                 `UPDATE ${schema}.settings SET value = jsonb_set(value, '{names}', $1::text::jsonb) WHERE key = 'character'`,

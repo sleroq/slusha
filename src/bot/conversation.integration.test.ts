@@ -641,22 +641,22 @@ test.skipIf(!databaseUrl)(
                 ).map((row) => row.messageId),
             ).toEqual([1001, 1002]);
             const key = { chatId: 42, topicId: 0 };
-            expect(
+            await expect(
                 actions.importFile!(
                     { ...key, topicId: 7 },
                     { targetRef: 'm1', filename: 'other.csv' },
                 ),
             ).rejects.toThrow('not available');
-            expect(
+            await expect(
                 actions.renderSvg!(key, {
                     filename: 'unsafe.png',
                     svg: '<svg><image href="file:///etc/hosts"/></svg>',
                 }),
             ).rejects.toThrow('standalone');
             await app.settings.setOption({ scope: 'global' }, 'shellEnabled', false);
-            expect(actions.sendFile!(key, { filename: 'chart.png', photo: true })).rejects.toThrow(
-                'Shell is disabled',
-            );
+            await expect(
+                actions.sendFile!(key, { filename: 'chart.png', photo: true }),
+            ).rejects.toThrow('Shell is disabled');
         } finally {
             await source.stop(true);
             await app.close();
@@ -2738,7 +2738,7 @@ test.skipIf(!databaseUrl)(
     async () => {
         await withApp(async ({ db, telegram, processUpdate }) => {
             telegram.sendError = { code: 429, description: 'Too Many Requests' };
-            expect(processUpdate(update(1, '/budget'))).rejects.toThrow('Too Many Requests');
+            await expect(processUpdate(update(1, '/budget'))).rejects.toThrow('Too Many Requests');
             expect(await db.select().from(events).where(eq(events.updateId, 1))).toHaveLength(1);
             expect((await db.select().from(chats))[0]?.sendBlocked).toBe(false);
             telegram.sendError = undefined;
@@ -3283,7 +3283,7 @@ test.skipIf(!databaseUrl)(
                 await reset(key);
                 throw new Error('interrupted reset');
             };
-            expect(processUpdate(update(2, '/forget'))).rejects.toThrow('interrupted reset');
+            await expect(processUpdate(update(2, '/forget'))).rejects.toThrow('interrupted reset');
             expect((await db.select().from(conversations))[0]?.pendingReset).not.toBeNull();
             sessions.reset = reset;
             await processUpdate(update(2, '/forget'));
@@ -3710,7 +3710,7 @@ test.skipIf(!databaseUrl)(
             });
             const key = { chatId: 42, topicId: 0 };
             expect(await actions.history!(key, { query: 'released secret' })).toBe('');
-            expect(actions.reply(key, { targetRef: 'm58', text: 'hidden' })).rejects.toThrow(
+            await expect(actions.reply(key, { targetRef: 'm58', text: 'hidden' })).rejects.toThrow(
                 'not available',
             );
 
@@ -3726,7 +3726,7 @@ test.skipIf(!databaseUrl)(
                 'released secret',
             );
             expect(await actions.history!(key, { query: 'still hidden' })).toBe('');
-            expect(actions.reply(key, { targetRef: 'm61', text: 'hidden' })).rejects.toThrow(
+            await expect(actions.reply(key, { targetRef: 'm61', text: 'hidden' })).rejects.toThrow(
                 'not available',
             );
             expect(context).toContain('trigger rotation');
@@ -3849,7 +3849,7 @@ test.skipIf(!databaseUrl)(
             app.sessions.shouldRotate = async () => false;
             await processUpdate(update(6, '/optout'));
             expect(await actions.history!(key, { query: 'private rotation secret' })).toBe('');
-            expect(actions.reply(key, { targetRef: 'm3', text: 'hidden' })).rejects.toThrow(
+            await expect(actions.reply(key, { targetRef: 'm3', text: 'hidden' })).rejects.toThrow(
                 'not available',
             );
 
@@ -4078,7 +4078,7 @@ test.skipIf(!databaseUrl)(
                 if (++count === 2) throw new Error('interrupted seed');
                 return append(key, event);
             };
-            expect(processUpdate(update(3, 'trigger'))).rejects.toThrow('interrupted seed');
+            await expect(processUpdate(update(3, 'trigger'))).rejects.toThrow('interrupted seed');
             expect((await db.select().from(conversations))[0]?.pendingRotation).toBe(true);
             sessions!.append = append;
             let context = '';
@@ -4654,7 +4654,7 @@ test.skipIf(!databaseUrl)('advertises js-exec only when the chat can use it', as
         expect(await actions.shell(key, { command })).toContain('42');
         await settings.setOption(chat, 'shellEnabled', false);
         expect(await promptFor(102)).not.toContain('js-exec');
-        expect(actions.shell(key, { command })).rejects.toThrow('Shell is disabled');
+        await expect(actions.shell(key, { command })).rejects.toThrow('Shell is disabled');
     });
 });
 
@@ -4923,10 +4923,12 @@ test.skipIf(!databaseUrl)(
             );
             expect(forumBranch).toContain('Other forum topic');
             expect(forumBranch).not.toContain('We need transactional DDL.');
-            expect(actions.history!(key, { branchRef: 'm7' })).rejects.toThrow('not available');
-            expect(actions.history!(key, { branchRef: 'm3', aroundRef: 'm3' })).rejects.toThrow(
-                'branchRef can only be combined with limit',
+            await expect(actions.history!(key, { branchRef: 'm7' })).rejects.toThrow(
+                'not available',
             );
+            await expect(
+                actions.history!(key, { branchRef: 'm3', aroundRef: 'm3' }),
+            ).rejects.toThrow('branchRef can only be combined with limit');
         });
     },
 );
@@ -5009,9 +5011,9 @@ test.skipIf(!databaseUrl)('history does not infer a reply branch from timing alo
                     .update(events)
                     .set({ optedOut: true })
                     .where(eq(events.messageId, lead.message_id));
-                expect(actions.history!(key, { branchRef: `m${lead.message_id}` })).rejects.toThrow(
-                    'not available',
-                );
+                await expect(
+                    actions.history!(key, { branchRef: `m${lead.message_id}` }),
+                ).rejects.toThrow('not available');
             }
             const result = await actions.history!(key, { branchRef: `m${orphan.message_id}` });
             expect(result).toContain('New unrelated subject');
@@ -5120,11 +5122,13 @@ test.skipIf(!databaseUrl)(
             expect(inWindow).not.toContain('morning coffee');
             expect(inWindow).not.toContain('lunch plans');
 
-            expect(actions.history!(key, { aroundRef: 'm4' })).rejects.toThrow('not available');
-            expect(await actions.history!(key, { beforeRef: 'm4' })).not.toContain('secret');
-            expect(actions.history!(key, { aroundRef: 'm5', beforeRef: 'm6' })).rejects.toThrow(
-                'cannot be combined',
+            await expect(actions.history!(key, { aroundRef: 'm4' })).rejects.toThrow(
+                'not available',
             );
+            expect(await actions.history!(key, { beforeRef: 'm4' })).not.toContain('secret');
+            await expect(
+                actions.history!(key, { aroundRef: 'm5', beforeRef: 'm6' }),
+            ).rejects.toThrow('cannot be combined');
 
             let toolContext = '';
             faux.setResponses([

@@ -9,7 +9,7 @@ on:
             - '.github/workflows/**'
     push:
         branches:
-            - main
+            - master
     schedule:
         - cron: '0 3 * * *'
 
